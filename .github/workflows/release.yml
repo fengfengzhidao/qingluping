@@ -1,0 +1,65 @@
+name: 发布 Windows 便携版
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    if: github.ref_type == 'tag'
+    runs-on: windows-2025
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - name: 校验版本号
+        run: |
+          $metadata = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          $version = $metadata.packages[0].version
+          if ($env:GITHUB_REF_NAME -cne "v$version" -or $version -notmatch '^\d+\.\d+\.\d+$') {
+            throw "标签 $env:GITHUB_REF_NAME 必须与 Cargo 版本 v$version 一致，且格式为 vX.Y.Z"
+          }
+
+      - name: 下载并校验 FFmpeg
+        run: |
+          $url = 'https://github.com/GyanD/codexffmpeg/releases/download/9.1/ffmpeg-9.1-essentials_build.zip'
+          $zip = Join-Path $env:RUNNER_TEMP 'ffmpeg.zip'
+          Invoke-WebRequest $url -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne 'b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd') {
+            throw 'FFmpeg 校验失败'
+          }
+          Expand-Archive $zip -DestinationPath $env:RUNNER_TEMP
+          $ffmpeg = Join-Path $env:RUNNER_TEMP 'ffmpeg-9.1-essentials_build'
+          "$ffmpeg\bin" >> $env:GITHUB_PATH
+          "FFMPEG_DIR=$ffmpeg" >> $env:GITHUB_ENV
+
+      - name: 检查格式
+        run: cargo fmt --check
+      - name: 运行测试
+        run: cargo test --release --locked
+      - name: 构建 Windows x64
+        run: cargo build --release --locked
+
+      - name: 打包并生成 SHA-256 校验文件
+        run: |
+          $name = "qingluping-$env:GITHUB_REF_NAME-windows-x64"
+          New-Item -ItemType Directory -Path $name
+          Copy-Item target\release\qingluping.exe, README.md, "$env:FFMPEG_DIR\bin\ffmpeg.exe" $name
+          Copy-Item "$env:FFMPEG_DIR\LICENSE" "$name\FFmpeg-LICENSE.txt"
+          Copy-Item "$env:FFMPEG_DIR\README.txt" "$name\FFmpeg-README.txt"
+          Compress-Archive -Path $name -DestinationPath "$name.zip"
+          $hash = (Get-FileHash "$name.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $name.zip" | Set-Content "$name.zip.sha256" -Encoding ascii
+          "PACKAGE=$name.zip" >> $env:GITHUB_ENV
+
+      - name: 发布 GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create $env:GITHUB_REF_NAME $env:PACKAGE "$env:PACKAGE.sha256" --verify-tag --title "轻录屏 $env:GITHUB_REF_NAME" --notes "下载下方 Windows x64 便携版 ZIP，完整解压后运行 qingluping.exe。已包含 FFmpeg，无需另行安装。"
