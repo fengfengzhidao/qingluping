@@ -1,0 +1,7 @@
+1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433 ffmpeg.tar.xz https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz
+090d730e867fc63631782a1287974635d1237d0fa7c6fd1d09fd543620a56689 x264.tar.gz https://codeload.github.com/mirror/x264/tar.gz/c24e06c2e184345ceb33eb20a15d1024d9fd3497
+b99a0b86c0ba9360ec7e78c4f1e43b1cbdf1e6936c8fa0f6835c0cd694a495a1 zlib.tar.gz https://codeload.github.com/madler/zlib/tar.gz/refs/tags/v1.3.2
+ddfe36cab873794038ae2c1210557ad34857a4b6bdc515785d1da9e175b1da1e lame.tar.gz https://deb.debian.org/debian/pool/main/l/lame/lame_3.100.orig.tar.gz
+4de3e2faf1e8307fb282e4a43f443191810f6a6b0a484fffa7995ba1c814c6ec vpl.tar.gz https://codeload.github.com/intel/libvpl/tar.gz/refs/tags/v2.17.0
+dbeaec433d93b850714760282f1d0992b1254fc3b5a6cb7d76fc1340a1e47563 nv.tar.gz https://codeload.github.com/FFmpeg/nv-codec-headers/tar.gz/refs/tags/n12.2.72.0
+0f521ad98041f8001147cded4a660127f18b1c27a801a5cd691bda1fa48381be amf-headers.tar.gz https://github.com/GPUOpen-LibrariesAndSDKs/AMF/releases/download/v1.5.3/AMF-headers-v1.5.3.tar.gz

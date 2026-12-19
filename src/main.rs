@@ -2,6 +2,7 @@
 mod audio;
 mod config;
 mod desktop;
+mod effects;
 mod engine;
 mod explorer;
 mod keys;
@@ -9,7 +10,10 @@ mod outline;
 mod preferences;
 mod region_menu;
 mod selector;
+mod shortcut_overlay;
 mod sound_menu;
+mod tray;
+mod updates;
 use engine::{Action, Event};
 use slint::{ComponentHandle, ModelRc, SharedString, VecModel};
 use std::{cell::RefCell, rc::Rc, sync::mpsc, thread, time::Duration};
@@ -17,7 +21,7 @@ use windows_capture::window::Window as Target;
 
 slint::slint! {
     #[edition = "1.19"]
-    import { ComboBox, Palette, LineEdit, Button, ScrollView } from "std-widgets.slint";
+    import { CheckBox, ComboBox, Palette, LineEdit, Button, ScrollView } from "std-widgets.slint";
     component Tool inherits Rectangle {
         in property <string> glyph;
         in property <string> label;
@@ -41,6 +45,17 @@ slint::slint! {
         background: active ? #e4efff : tap.has-hover ? #f1f5fa : transparent;
         Text { text: root.label; font-size: 14px; font-weight: root.active ? 650 : 400; color: root.active ? #155aab : #50627a; vertical-alignment: center; horizontal-alignment: center; }
         tap := TouchArea { enabled: root.available; mouse-cursor: pointer; clicked => { root.choose(); } }
+    }
+    export component CountIn inherits Window {
+        no-frame:true; always-on-top:true; width: 204px; height: 76px;
+        default-font-family:"Microsoft YaHei UI"; background:#183855;
+        in property<int> seconds;
+        callback cancel();
+        HorizontalLayout {
+            padding:14px; spacing:10px;
+            Text { text:root.seconds + " 秒后开始"; color:white; font-size:17px; font-weight:600; vertical-alignment:center; }
+            Button { text:"取消"; clicked=>{root.cancel();} }
+        }
     }
     export component Panel inherits Window {
         icon: @image-url("../assets/logo.png"); title: "轻录屏"; init => { Palette.color-scheme = ColorScheme.light; }
@@ -66,9 +81,13 @@ slint::slint! {
         callback action(int);
         callback picked(int,int,int,int);
         in property <bool> picking;
+        in property <int> countdown;
+        in property <float> system-level;
+        in property <float> mic-level;
         VerticalLayout {
             padding: 9px; spacing: 4px;
-            if !root.recording: HorizontalLayout {
+            if root.countdown > 0: HorizontalLayout { height:32px; Text { text: root.countdown + " 秒后开始" + (root.audio-only ? "录音" : "录制"); color:#155aab; font-size:16px; vertical-alignment:center; } Button { text:"取消倒计时"; clicked => {root.action(0);} } }
+            if !root.recording && root.countdown == 0: HorizontalLayout {
                 height: 32px; spacing: 6px;
                 ModeTab { label: "视频录制"; active: !root.audio-only; available: !root.busy && !root.editing; choose => {root.action(8);} }
                 ModeTab { label: "音频录制"; active: root.audio-only; available: !root.busy && !root.editing; choose => {root.action(9);} }
@@ -89,6 +108,14 @@ slint::slint! {
                 HorizontalLayout {
                     padding-left: 12px; padding-right: 12px; spacing: 12px;
                     Text { text: root.paused ? "已暂停" : root.audio-only ? "录音中" : "录制中"; color: root.paused ? #aa680d : #d33742; font-size: 14px; font-weight: 600; vertical-alignment: center; }
+                    for level[i] in [root.system-level, root.mic-level]: HorizontalLayout {
+                        visible: i == 0 ? (root.audio-only ? root.sound-system : root.system-audio) : (root.audio-only ? root.sound-mic : root.mic)>0;
+                        width: 76px; spacing: 4px;
+                        Text { text: i==0 ? "系统" : "话筒"; font-size:11px; color:#486582; vertical-alignment:center; }
+                        Rectangle { height:6px; width:46px; y:13px; background:#dde7f1; border-radius:3px;
+                            Rectangle { x: 0px; width: parent.width * level; background:level > 0.94 ? #db4141 : #0da67c; border-radius:3px; }
+                        }
+                    }
                     Text { text: root.audio-only ? (root.sound-system ? "系统声音" : "") + (root.sound-system && root.sound-mic > 0 ? " + " : "") + (root.sound-mic > 0 ? root.microphones[root.sound-mic] : "") : root.selected == 0 ? root.screen-name : root.targets[root.selected]; color: #486582; font-size: 13px; overflow: elide; horizontal-alignment: right; vertical-alignment: center; }
                 }
             }
@@ -195,6 +222,23 @@ slint::slint! {
     }
     export component Preferences inherits Window {
         in property <string> version;
+        in property <string> update-status: "尚未检查更新";
+        in property <bool> has-update;
+        in-out property <int> quality <=> quality-field.current-index;
+        in-out property <int> fps <=> fps-field.current-index;
+        in-out property <int> resolution <=> resolution-field.current-index;
+        in-out property <int> delay <=> delay-field.current-index;
+        in-out property <bool> clicks <=> clicks-field.checked;
+        in-out property <bool> combos <=> combos-field.checked;
+        pure callback key-preview(int,int,int) -> image;
+        in-out property <int> key-style <=> key-style-field.current-index;
+        in-out property <int> key-size <=> key-size-field.current-index;
+        in-out property <int> key-duration <=> key-duration-field.current-index;
+        in-out property <int> key-rows <=> key-rows-field.current-index;
+        in-out property <int> camera <=> camera-field.current-index;
+        in-out property <int> cam-size <=> cam-size-field.current-index;
+        in-out property <bool> to-tray <=> to-tray-field.checked;
+        in-out property <bool> updates <=> updates-field.checked;
         icon: @image-url("../assets/logo.png"); title: "轻录屏设置"; width: 620px; height: 364px;
         background: #fafcff; default-font-family: "Microsoft YaHei UI";
         init => { Palette.color-scheme = ColorScheme.light; }
@@ -214,10 +258,10 @@ slint::slint! {
         Rectangle {
             x: 14px; y: 14px; width: 126px; height: 276px;
             background: #eef3fa; border-radius: 8px;
-            for name[i] in ["视频录制","音频录制","快捷键","文件保存"]: Rectangle {
-                x: 6px; y: 6px + i * 46px; width: 114px; height: 42px; border-radius: 6px;
-                background: root.page==i ? #d6e8ff : tap.has-hover ? #e3edf9 : transparent;
-                Text { text: name; color: root.page==i ? #155aab : #3e536e; font-weight: root.page==i ? 650 : 400; font-size: 14px; vertical-alignment: center; horizontal-alignment: center; }
+            for name[i] in ["视频录制","音频录制","快捷键","文件保存","画面叠加","通用设置"]: Rectangle {
+                x: 6px; y: 6px + i * 39px; width: 114px; height: 36px; border-radius: 6px;
+                background: (root.page==i || (root.page==6 && i==4)) ? #d6e8ff : tap.has-hover ? #e3edf9 : transparent;
+                Text { text: name; color: (root.page==i || (root.page==6 && i==4)) ? #155aab : #3e536e; font-weight: (root.page==i || (root.page==6 && i==4)) ? 650 : 400; font-size: 14px; vertical-alignment: center; horizontal-alignment: center; }
                 tap := TouchArea { mouse-cursor: pointer; clicked => {root.page=i;root.notice="";} }
             }
             Text {
@@ -234,7 +278,53 @@ slint::slint! {
                 Section { x: 20px; y: 20px; text: "视频录制"; }
                 Label { x: 20px; y: 70px; text: "视频编码器"; }
                 codecs := ComboBox { x: 128px; y: 62px; width: 304px; height: 34px; model: ["自动 · 优先 GPU 硬件编码","NVIDIA NVENC","Intel Quick Sync (QSV)","AMD AMF","CPU · x264"]; }
-                Label { x: 20px; y: 122px; text: "MP4    ·    H.264    ·    30 FPS"; color: #597592; }
+                Label { x: 20px; y: 118px; text: "画质"; }
+                quality-field := ComboBox { x:128px; y:110px; width:304px; height:34px; model:["标准 · 均衡","高清 · 文件较大","经济 · 节省空间"]; }
+                Label { x: 20px; y: 166px; text: "帧率"; }
+                fps-field := ComboBox { x:128px; y:158px; width:304px; height:34px; model:["30 FPS","60 FPS","24 FPS","15 FPS"]; }
+                Label { x: 20px; y: 214px; text: "输出尺寸"; }
+                resolution-field := ComboBox { x:128px; y:206px; width:304px; height:34px; model:["原始尺寸","最大 1920 × 1080","最大 1280 × 720"]; }
+            }
+            Rectangle {
+                visible: root.page==4;
+                Section { x:20px; y:20px; text:"画面叠加"; }
+                clicks-field := CheckBox { x:20px; y:60px; text:"鼠标点击波纹（左键蓝色，右键橙色）"; }
+                combos-field := CheckBox { x:20px; y:96px; text:"快捷键显示（左下角）"; }
+                Button { x:310px; y:90px; width:122px; height:32px; text:"显示样式…"; clicked=>{root.page=6;root.notice="";} }
+                Label { x:20px; y:144px; text:"默认摄像头"; }
+                camera-field := ComboBox { x:128px; y:136px; width:304px; height:34px; model:["关闭","右下角","左下角","右上角","左上角"]; }
+                Label { x:20px; y:190px; text:"画中画大小"; }
+                cam-size-field := ComboBox { x:128px; y:182px; width:304px; height:34px; enabled:root.camera>0; model:["中 · 25%","小 · 20%","大 · 33%"]; }
+                Label { x:20px; y:236px; text:"仅写入视频。录制敏感操作前请关闭快捷键显示。"; color:#597592; }
+            }
+            Rectangle {
+                visible: root.page==6;
+                Section { x:20px; y:20px; text:"快捷键显示样式"; }
+                Button { x:308px; y:14px; width:124px; height:30px; text:"返回画面叠加"; clicked=>{root.page=4;} }
+                Label { x:20px; y:65px; text:"样式"; }
+                key-style-field := ComboBox { x:82px; y:57px; width:134px; height:34px; model:["蓝框白字","深色底","浅色底"]; }
+                Label { x:20px; y:110px; text:"字号"; }
+                key-size-field := ComboBox { x:82px; y:102px; width:134px; height:34px; model:["中","小","大"]; }
+                Label { x:20px; y:155px; text:"停留"; }
+                key-duration-field := ComboBox { x:82px; y:147px; width:134px; height:34px; model:["3 秒","1 秒","2 秒","5 秒"]; }
+                Label { x:20px; y:200px; text:"最多"; }
+                key-rows-field := ComboBox { x:82px; y:192px; width:134px; height:34px; model:["3 条","1 条","2 条","4 条","5 条"]; }
+                if root.page==6: Rectangle {
+                    x:232px; y:57px; width:200px; height:169px; border-radius:6px; clip:true;
+                    Image { width:100%; height:100%; source:root.key-preview(root.key-style,root.key-size,root.key-rows); }
+                }
+                CheckBox { x:20px; y:238px; text:"在录像左下角显示快捷键"; checked <=> root.combos; }
+            }
+            Rectangle {
+                visible: root.page==5;
+                Section { x:20px; y:20px; text:"通用设置"; }
+                Label { x:20px; y:64px; text:"录制倒计时"; }
+                delay-field := ComboBox { x:128px; y:56px; width:304px; height:34px; model:["立即开始","3 秒","5 秒","10 秒"]; }
+                to-tray-field := CheckBox { x:20px; y:106px; text:"关闭主面板时收起到系统托盘"; }
+                updates-field := CheckBox { x:20px; y:142px; text:"启动时自动检查 GitHub 更新"; }
+                Button { x:20px; y:182px; width:110px; height:32px; text:"检查更新"; clicked => {root.command(4);} }
+                Button { x:140px; y:182px; width:110px; height:32px; text:"发布页面"; clicked => {root.command(5);} }
+                Label { x:20px; y:230px; width:410px; text:root.update-status; overflow:elide; color:root.has-update ? #098673 : #597592; }
             }
             Rectangle {
                 visible: root.page==1;
@@ -266,7 +356,9 @@ slint::slint! {
                 Button { x: 352px; y: 88px; width: 80px; height: 34px; text: "浏览…"; clicked => {root.command(2);} }
                 Label { x: 20px; y: 164px; text: "下个编号"; }
                 num := LineEdit { x: 128px; y: 156px; width: 130px; height: 34px; input-type: InputType.number; }
-                Label { x: 20px; y: 220px; text: "录像、录音和截图共用编号，自动跳过重名文件。"; color: #597592; }
+                Button { x:274px; y:156px; width:158px; height:34px; text:"保存设置并恢复录制"; clicked => {root.command(6);} }
+                Label { x:20px; y:212px; text:"录像、录音和截图共用编号，自动跳过重名文件。"; color:#597592; }
+                Label { x:20px; y:238px; text:"恢复会扫描已保存的目录，另存新文件并保留原始数据。"; color:#597592; }
             }
         }
         Label { x:16px; y:293px; width:586px; height:22px; text: root.notice; color: #c12c39; overflow: elide; }
@@ -404,7 +496,7 @@ impl Job {
     }
 }
 fn show_outline(ui: &Panel, selected: bool) -> bool {
-    selected && !ui.get_audio_only() && !ui.window().is_minimized()
+    selected && !ui.get_audio_only() && !ui.window().is_minimized() && !tray::hidden(ui)
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -426,6 +518,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let store = config::Store::open()?;
     let keys = Rc::new(keys::Keys::new());
     let cfg = store.get();
+    let startup = ui.as_weak();
+    let folder = cfg.dir.clone();
+    thread::spawn(move || {
+        if audio::has_pending(&folder) {
+            let _ = startup.upgrade_in_event_loop(|ui| {
+                if !ui.get_busy() && ui.get_info().is_empty() {
+                    ui.set_info("发现中断的录制，请到「设置 → 文件保存」尝试恢复".into());
+                }
+            });
+        }
+    });
     preferences::display(&ui, &cfg);
     if let Err(e) = keys.set(cfg.keys) {
         ui.set_info(format!("快捷键未启用，{e}").into());
@@ -438,7 +541,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let sound = sound_menu::SoundPicker::new()?;
     let popup = sound.as_weak();
     let monitor_popup = sound.as_weak();
+    let exiting = Rc::new(std::cell::Cell::new(false));
+    let exit_on_close = exiting.clone();
+    let closing = ui.as_weak();
+    let close_store = store.clone();
     ui.window().on_close_requested(move || {
+        if let Some(panel) = closing.upgrade() {
+            if panel.get_editing() || panel.get_picking() {
+                return slint::CloseRequestResponse::KeepWindowShown;
+            }
+            if close_store.get().to_tray && tray::hide(&panel) {
+                if let Some(d) = popup.upgrade() {
+                    let _ = d.hide();
+                }
+                return slint::CloseRequestResponse::KeepWindowShown;
+            }
+            if panel.get_countdown() > 0 {
+                panel.invoke_action(0);
+            }
+            if panel.get_busy() {
+                if panel.get_recording() {
+                    panel.invoke_action(0);
+                }
+                exit_on_close.set(true);
+                return slint::CloseRequestResponse::KeepWindowShown;
+            }
+        }
         if let Some(d) = popup.upgrade() {
             let _ = d.hide();
         }
@@ -476,13 +604,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None::<thread::JoinHandle<std::io::Result<()>>>,
     ));
     let pending = opening.clone();
+    let countdown = Rc::new(std::cell::Cell::new(None::<std::time::Instant>));
+    let start_at = countdown.clone();
     ui.on_action(move |key| {
         let ui = weak.unwrap();
+        if start_at.get().is_some() {
+            if key == 0 {
+                start_at.set(None);
+                ui.set_countdown(0);
+                ui.set_busy(false);
+                ui.set_info("已取消倒计时".into());
+            }
+            return;
+        }
         if ui.get_editing() || (ui.get_busy() && !ui.get_recording()) {
             return;
         }
         if key != 10 && sound.window().is_visible() {
             let _ = sound.hide();
+        }
+        if key == 13 && !ui.get_busy() {
+            let (tx, _) = mpsc::channel();
+            let (events, rx) = mpsc::channel();
+            let dir = store.clone();
+            let handle =
+                thread::spawn(move || audio::recover(dir, events).map_err(|e| e.to_string()));
+            *active.borrow_mut() = Some(Job { tx, rx, handle });
+            ui.set_busy(true);
+            ui.set_info("正在尝试恢复录制…".into());
+            return;
         }
         if key == 8 || key == 9 {
             if !ui.get_busy() {
@@ -577,6 +727,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             return;
         }
+        let delay = store.get().seconds();
+        if key == 0 && !ui.get_busy() && delay > 0 {
+            start_at.set(Some(std::time::Instant::now() + Duration::from_secs(delay)));
+            ui.set_countdown(delay as i32);
+            ui.set_busy(true);
+            ui.set_info("".into());
+            return;
+        }
+        let key = if key == 12 { 0 } else { key };
         let mut state = active.borrow_mut();
         if let Some(j) = state.as_ref() {
             match key {
@@ -589,6 +748,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     let p = !ui.get_paused();
                     j.send(Action::Pause(p));
                     ui.set_paused(p);
+                    if p {
+                        ui.set_system_level(0.);
+                        ui.set_mic_level(0.);
+                    }
                 }
                 2 => j.send(Action::Photo),
                 _ => (),
@@ -693,6 +856,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let active = job.clone();
     let last_check = std::cell::Cell::new(std::time::Instant::now());
     let displayed_area = std::cell::Cell::new(None);
+    let tray = RefCell::new(tray::Tray::default());
+    let count_in = CountIn::new()?;
+    let parent = ui.as_weak();
+    count_in.on_cancel(move || {
+        if let Some(panel) = parent.upgrade()
+            && panel.get_countdown() > 0
+        {
+            panel.invoke_action(0);
+        }
+    });
+    let parent = ui.as_weak();
+    count_in.window().on_close_requested(move || {
+        if let Some(panel) = parent.upgrade()
+            && panel.get_countdown() > 0
+        {
+            panel.invoke_action(0);
+        }
+        slint::CloseRequestResponse::HideWindow
+    });
     timer.start(
         slint::TimerMode::Repeated,
         Duration::from_millis(100),
@@ -702,6 +884,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 sound_menu::close_if_inactive(&d);
             }
             instance.restore(&ui);
+            match tray.borrow_mut().poll(&ui) {
+                1 => desktop::restore_panel(&ui),
+                cmd @ 2..=5 if !exiting.get() => {
+                    let starting = !ui.get_busy();
+                    ui.invoke_action(cmd as i32 - 2);
+                    if matches!(cmd, 2 | 4) && !ui.get_busy() && tray::hidden(&ui) && starting {
+                        desktop::restore_panel(&ui);
+                    }
+                }
+                6 if !ui.get_editing() && !ui.get_picking() => {
+                    if ui.get_recording() || ui.get_countdown() > 0 {
+                        ui.invoke_action(0);
+                    }
+                    if !ui.get_busy() {
+                        let _ = slint::quit_event_loop();
+                        return;
+                    }
+                    exiting.set(true);
+                }
+                _ => {}
+            }
             if pending
                 .borrow()
                 .as_ref()
@@ -720,9 +923,33 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if ui.get_editing() {
                     continue;
                 }
-                if (!ui.get_busy() && k != 2) || ui.get_recording() {
+                if (!ui.get_busy() && k != 2)
+                    || ui.get_recording()
+                    || (k == 1 && ui.get_countdown() > 0)
+                {
                     ui.invoke_action(k - 1);
                 }
+            }
+            if let Some(deadline) = countdown.get() {
+                let left = deadline.saturating_duration_since(std::time::Instant::now());
+                ui.set_countdown(left.as_secs_f32().ceil() as i32);
+                if left.is_zero() {
+                    let _ = count_in.hide();
+                    countdown.set(None);
+                    ui.set_busy(false);
+                    ui.invoke_action(12);
+                    if !ui.get_busy() && tray::hidden(&ui) {
+                        desktop::restore_panel(&ui);
+                    }
+                }
+            }
+            if ui.get_countdown() > 0 && (tray::hidden(&ui) || ui.window().is_minimized()) {
+                count_in.set_seconds(ui.get_countdown());
+                if !count_in.window().is_visible() {
+                    let _ = count_in.show();
+                }
+            } else if count_in.window().is_visible() {
+                let _ = count_in.hide();
             }
             if !ui.get_busy()
                 && !ui.get_audio_only()
@@ -764,17 +991,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         prune(&ui, selected_area.get(), &list, &failed.borrow());
                     }
                     Event::Usage(msg) => ui.set_usage(msg.into()),
+                    Event::Levels(sys, mic) => {
+                        if !ui.get_paused() {
+                            ui.set_system_level(sys);
+                            ui.set_mic_level(mic);
+                        }
+                    }
                     Event::Time(s) => {
                         ui.set_elapsed(
                             format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60).into(),
                         );
                     }
-                    Event::Encoder(name) => {
-                        ui.set_info(format!("H.264  ·  30 FPS  ·  {name}").into())
-                    }
+                    Event::Encoder(name) => ui.set_info(format!("H.264  ·  {name}").into()),
                     Event::Saved(f) => ui.set_info(
                         format!("已保存  {}", f.file_name().unwrap().to_string_lossy()).into(),
                     ),
+                    Event::Notice(msg) => ui.set_info(msg.into()),
                     Event::Error(e) => ui.set_info(e.into()),
                 }
             }
@@ -786,9 +1018,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .join()
                     .unwrap_or_else(|_| Err("录制线程异常退出".into()))
                 {
-                    ui.set_info(e.into())
+                    ui.set_info(e.into());
+                    exiting.set(false);
+                    if tray::hidden(&ui) {
+                        desktop::restore_panel(&ui);
+                    }
+                }
+                if exiting.get() {
+                    let _ = slint::quit_event_loop();
                 }
                 ui.set_busy(false);
+                ui.set_system_level(0.);
+                ui.set_mic_level(0.);
                 ui.set_recording(false);
                 ui.set_paused(false);
             }
@@ -827,8 +1068,37 @@ fn record_own_panel() {
     let service = Rc::new(keys::Keys::new());
     let dialog = preferences::setup(&ui, test_store.clone(), service.clone()).unwrap();
     let original = test_store.get();
-    dialog.set_page(2);
     preferences::show(&ui, &dialog, &original);
+    let preview = |window: &slint::Window, name: &str| {
+        if let Ok(img) = window.take_snapshot() {
+            let mut bytes = format!("P6\n{} {}\n255\n", img.width(), img.height()).into_bytes();
+            for p in img.as_slice() {
+                bytes.extend([p.r, p.g, p.b]);
+            }
+            std::fs::write(format!("target/{name}.ppm"), bytes).unwrap();
+        }
+    };
+    for page in [0, 3, 4, 5, 6] {
+        dialog.set_page(page);
+        preview(dialog.window(), &format!("settings-{page}"));
+    }
+    ui.set_editing(false);
+    ui.set_recording(true);
+    ui.set_system_audio(true);
+    ui.set_mic(1);
+    ui.set_system_level(0.65);
+    ui.set_mic_level(0.97);
+    preview(ui.window(), "levels");
+    ui.set_recording(false);
+    ui.set_system_audio(false);
+    ui.set_mic(0);
+    ui.set_busy(true);
+    ui.set_countdown(5);
+    preview(ui.window(), "countdown");
+    ui.set_countdown(0);
+    ui.set_busy(false);
+    ui.set_editing(true);
+    dialog.set_page(2);
     use slint::platform::{Key, PointerEventButton, WindowEvent};
     let pos = slint::LogicalPosition::new(340., 88.);
     let window = dialog.window();
@@ -849,6 +1119,18 @@ fn record_own_panel() {
     assert_eq!(dialog.get_start().as_str(), "Ctrl+Shift+F18");
     dialog.set_pause("Ctrl+Shift+F19".into());
     dialog.set_photo("Ctrl+Shift+F20".into());
+    dialog.set_fps(1);
+    dialog.set_resolution(1);
+    dialog.set_quality(1);
+    dialog.set_delay(2);
+    dialog.set_clicks(true);
+    dialog.set_combos(true);
+    dialog.set_key_style(2);
+    dialog.set_key_size(1);
+    dialog.set_key_duration(3);
+    dialog.set_key_rows(4);
+    dialog.set_camera(2);
+    dialog.set_cam_size(2);
     dialog.set_rate(1);
     dialog.set_bitrate(3);
     dialog.set_format(2);
@@ -862,6 +1144,28 @@ fn record_own_panel() {
         (44100, 320, 2)
     );
     assert!(!ui.get_editing(), "{}", dialog.get_notice());
+    let changed = test_store.get();
+    assert_eq!(
+        (
+            changed.frames(),
+            changed.seconds(),
+            changed.camera,
+            changed.cam_size,
+            changed.quality,
+            changed.resolution
+        ),
+        (60, 5, 2, 2, 1, 1)
+    );
+    assert!(changed.clicks && changed.combos);
+    assert_eq!(
+        (
+            changed.key_style,
+            changed.key_size,
+            changed.key_duration,
+            changed.key_rows
+        ),
+        (2, 1, 3, 4)
+    );
     assert_eq!(
         config::Store::test(dir.clone()).get().keys[0],
         "Ctrl+Shift+F18"
@@ -1035,7 +1339,12 @@ fn record_own_panel() {
                     assert!(!test_frame.visible());
                     test_frame.prepare(show_outline(&ui, true));
                     assert!(!test_frame.visible());
+                    let mut test_tray = tray::Tray::default();
+                    test_tray.poll(&ui);
+                    assert!(tray::hide(&ui));
+                    assert!(tray::hidden(&ui));
                     desktop::restore_panel(&ui);
+                    assert!(!tray::hidden(&ui));
                 }
                 3 => {
                     test_frame.show(show_outline(&ui, true).then_some(outline::Mode::Edit));
@@ -1101,6 +1410,7 @@ fn record_own_panel() {
             _ => (),
         }
     }
+
     assert!(verified.get());
     assert_eq!(saved, 6);
     assert_eq!(chosen.borrow().len(), 1);

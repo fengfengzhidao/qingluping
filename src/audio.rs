@@ -24,6 +24,7 @@ struct Input {
     active: bool,
     epoch: Option<std::time::Instant>,
     consumed: u64,
+    peak: u16,
 }
 #[derive(Default)]
 pub enum Mic {
@@ -65,11 +66,31 @@ pub fn same_device(a: &cpal::Device, b: &cpal::Device) -> bool {
     }
 }
 
+enum Pcm {
+    Temp(NamedTempFile),
+    Saved(std::fs::File, std::path::PathBuf),
+}
+impl Pcm {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Temp(f) => f.path(),
+            Self::Saved(_, path) => path,
+        }
+    }
+    fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Temp(f) => f.write_all(buf),
+            Self::Saved(f, _) => f.write_all(buf),
+        }
+    }
+}
+
 struct Track {
+    system: bool,
     queue: Arc<Mutex<Input>>,
     stream: Option<Stream>,
     rate: u64,
-    file: NamedTempFile,
+    file: Pcm,
     written: u64,
 }
 impl Track {
@@ -105,6 +126,7 @@ impl Track {
                         for frame in buf.as_slice::<$ty>().unwrap().chunks_exact(channels) {
                             let l = frame[0].to_sample::<i16>();
                             let r = frame.get(1).map_or(l, |v| v.to_sample::<i16>());
+                            q.peak = q.peak.max(l.unsigned_abs()).max(r.unsigned_abs());
                             q.samples.push_back([l, r]);
                         }
                     }};
@@ -127,8 +149,9 @@ impl Track {
         Ok(Self {
             queue,
             stream: Some(stream),
+            system,
             rate,
-            file: NamedTempFile::new()?,
+            file: Pcm::Temp(NamedTempFile::new()?),
             written: 0,
         })
     }
@@ -149,6 +172,16 @@ impl Track {
         }
         drop(q);
         self.file.write_all(&buf)
+    }
+}
+
+pub struct Cache(std::path::PathBuf);
+impl Cache {
+    pub fn complete(self) {
+        for name in ["tracks.json", "0.pcm", "1.pcm"] {
+            let _ = std::fs::remove_file(self.0.join(name));
+        }
+        let _ = std::fs::remove_dir(self.0);
     }
 }
 
@@ -180,6 +213,7 @@ impl Audio {
         for track in &self.0 {
             let mut q = track.queue.lock().unwrap();
             q.active = on;
+            q.peak = 0;
             if on {
                 q.samples.clear();
                 q.epoch = Some(std::time::Instant::now());
@@ -187,9 +221,33 @@ impl Audio {
             }
         }
     }
-    pub fn tick(&mut self, frames: u64) -> io::Result<()> {
+    pub fn protect(&mut self, path: &Path) -> io::Result<Cache> {
+        let mut cache_path = path.as_os_str().to_owned();
+        cache_path.push(".qlp");
+        let cache = std::path::PathBuf::from(cache_path);
+        std::fs::create_dir(&cache)?;
+        let rates: Vec<_> = self.0.iter().map(|t| t.rate).collect();
+        std::fs::write(cache.join("tracks.json"), serde_json::to_vec(&rates)?)?;
+        for (i, t) in self.0.iter_mut().enumerate() {
+            let p = cache.join(format!("{i}.pcm"));
+            t.file = Pcm::Saved(std::fs::File::create_new(&p)?, p);
+        }
+        Ok(Cache(cache))
+    }
+    pub fn levels(&self, tx: &Sender<Event>) {
+        if self.0.is_empty() {
+            return;
+        }
+        let mut levels = [0f32; 2];
+        for t in &self.0 {
+            let peak = std::mem::take(&mut t.queue.lock().unwrap().peak);
+            levels[usize::from(!t.system)] = (peak as f32 / 32768.).sqrt();
+        }
+        let _ = tx.send(Event::Levels(levels[0], levels[1]));
+    }
+    pub fn tick(&mut self, frames: u64, fps: u64) -> io::Result<()> {
         for t in &mut self.0 {
-            t.flush_to(frames * t.rate / 30)?
+            t.flush_to(frames * t.rate / fps)?
         }
         Ok(())
     }
@@ -243,7 +301,7 @@ impl Audio {
         };
         crate::engine::finish(cmd.arg(path).spawn()?)
     }
-    pub fn mux(mut self, video: &Path, frames: u64) -> Result<()> {
+    pub fn mux(mut self, video: &Path, frames: u64, fps: u64) -> Result<()> {
         if self.0.is_empty() {
             return Ok(());
         }
@@ -251,7 +309,7 @@ impl Audio {
         for t in &mut self.0 {
             t.stream.take();
         }
-        self.tick(frames)?;
+        self.tick(frames, fps)?;
         let dir = tempfile::tempdir_in(video.parent().unwrap())?;
         let output = dir.path().join("mixed.mp4");
         let mut cmd = crate::engine::ffmpeg()?;
@@ -306,21 +364,26 @@ pub fn record(
     let folder = store.folder()?;
     let temp = tempfile::tempdir_in(folder)?;
     let mut audio = Audio::open(system, mic)?;
+    let extension = format.ext();
+    let path = store.allocate(extension)?;
+    let cache = audio.protect(&path)?;
     let elapsed = audio.capture(rx, &tx)?;
     for track in &mut audio.0 {
         track.stream.take();
     }
     if elapsed.is_zero() {
+        drop(audio);
+        cache.complete();
         return Ok(());
     }
-    let extension = format.ext();
-    let path = store.allocate(extension)?;
     let output = temp.path().join(format!("audio.{extension}"));
     audio.export(&output, format, &store.get())?;
     if path.try_exists()? {
         return Err("保存时文件名已被占用".into());
     }
     std::fs::rename(output, &path)?;
+    drop(audio);
+    cache.complete();
     let _ = tx.send(Event::Saved(path));
     Ok(())
 }
@@ -333,12 +396,17 @@ impl Audio {
         let mut paused = false;
         let mut last = Instant::now();
         let mut shown = None;
+        let mut meter = Instant::now();
         self.active(true);
         loop {
             let action = rx.recv_timeout(Duration::from_millis(30));
             let now = Instant::now();
             if !paused {
                 elapsed += now - last;
+                if meter.elapsed() >= Duration::from_millis(80) {
+                    self.levels(tx);
+                    meter = now;
+                }
             }
             last = now;
             if shown != Some(elapsed.as_secs()) {
@@ -364,6 +432,119 @@ impl Audio {
     }
 }
 
+// Only fixed filenames beneath an application-created cache may become FFmpeg inputs.
+fn restore_one(cache: &Path, store: &crate::config::Store, audio_only: bool) -> Result<()> {
+    let original = cache.with_extension("");
+    let video =
+        !audio_only && original.extension().is_some_and(|e| e == "mp4") && original.is_file();
+    let marker = cache.join("tracks.json");
+    if marker.metadata()?.len() > 128 {
+        return Err("恢复信息无效".into());
+    }
+    let rates: Vec<u64> = serde_json::from_slice(&std::fs::read(&marker)?)?;
+    if rates.len() > 2 || rates.iter().any(|&r| !(8000..=384000).contains(&r)) {
+        return Err("恢复采样率无效".into());
+    }
+    let mut cmd = crate::engine::ffmpeg()?;
+    cmd.stdin(Stdio::null())
+        .stderr(Stdio::piped())
+        .args(["-v", "error", "-n"]);
+    if video {
+        cmd.args(["-f", "mov", "-i"]).arg(&original);
+    }
+    let mut tracks = 0;
+    for (i, rate) in rates.iter().enumerate() {
+        let path = cache.join(format!("{i}.pcm"));
+        if path.metadata().is_ok_and(|m| m.len() >= 4) {
+            cmd.args(["-f", "s16le", "-ac", "2", "-ar", &rate.to_string(), "-i"])
+                .arg(path);
+            tracks += 1;
+        }
+    }
+    if !video && tracks == 0 {
+        return Err("没有可用片段".into());
+    }
+    if video {
+        cmd.args(["-map", "0:v:0", "-c:v", "copy"]);
+    }
+    let first = usize::from(video);
+    if tracks == 2 {
+        cmd.args([
+            "-filter_complex",
+            &format!(
+                "[{first}:a][{}:a]amix=inputs=2:duration=longest[a]",
+                first + 1
+            ),
+            "-map",
+            "[a]",
+        ]);
+    } else if tracks == 1 {
+        cmd.args(["-map", &format!("{first}:a")]);
+    }
+    if tracks > 0 {
+        if video {
+            cmd.args(["-c:a", "aac", "-ar", "48000", "-b:a", "192k"]);
+        } else {
+            cmd.args(["-c:a", "flac"]);
+        }
+    }
+    let ext = if video { "mp4" } else { "flac" };
+    let temp = tempfile::tempdir_in(store.folder()?)?;
+    let out = temp.path().join(format!("recovered.{ext}"));
+    if let Err(err) = crate::engine::finish(
+        cmd.args(["-abort_on", "empty_output_stream"])
+            .arg(&out)
+            .spawn()?,
+    ) {
+        // A crash before the first complete video fragment can still leave useful PCM.
+        if video && tracks > 0 {
+            return restore_one(cache, store, true);
+        }
+        return Err(err);
+    }
+    let path = store.allocate(ext)?;
+    if path.try_exists()? {
+        return Err("文件已存在".into());
+    }
+    std::fs::rename(out, path)?;
+    std::fs::rename(&marker, cache.join("recovered.json"))?;
+    Ok(())
+}
+
+fn is_pending(e: &std::fs::DirEntry) -> bool {
+    let p = e.path();
+    e.file_type().is_ok_and(|t| t.is_dir())
+        && p.extension().is_some_and(|s| s == "qlp")
+        && p.join("tracks.json").is_file()
+}
+pub fn has_pending(folder: &Path) -> bool {
+    std::fs::read_dir(folder).is_ok_and(|mut items| items.any(|e| e.is_ok_and(|e| is_pending(&e))))
+}
+
+pub fn recover(store: crate::config::Store, tx: Sender<Event>) -> Result<()> {
+    let mut ok = 0;
+    let mut failed = 0;
+    for entry in std::fs::read_dir(store.folder()?)? {
+        let e = entry?;
+        let p = e.path();
+        if !is_pending(&e) {
+            continue;
+        }
+        if restore_one(&p, &store, false).is_ok() {
+            ok += 1
+        } else {
+            failed += 1
+        }
+    }
+    let msg = if ok + failed == 0 {
+        "没有待恢复的录制".into()
+    } else {
+        format!("已另存 {ok} 项，失败 {failed} 项，原始文件保留在保存目录")
+    };
+    tx.send(Event::Notice(msg)).ok();
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -374,8 +555,9 @@ mod tests {
         let mut audio = Audio(vec![Track {
             queue: queue.clone(),
             stream: None,
+            system: false,
             rate: 48000,
-            file: NamedTempFile::new()?,
+            file: Pcm::Temp(NamedTempFile::new()?),
             written: 0,
         }]);
         let (commands, rx) = mpsc::channel();
@@ -399,6 +581,41 @@ mod tests {
             audio.0[0].written,
             (duration.as_nanos() * 48000 / 1_000_000_000) as u64
         );
+        Ok(())
+    }
+    #[test]
+    fn interrupted_audio_and_levels() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let store = crate::config::Store::test(tmp.path().to_owned());
+        let mut audio = Audio::default();
+        for system in [true, false] {
+            let mut q = Input::default();
+            q.peak = if system { 8192 } else { 32768 };
+            q.samples.resize(4800, [1234, 2345]);
+            audio.0.push(Track {
+                queue: Arc::new(Mutex::new(q)),
+                stream: None,
+                rate: 48000,
+                system,
+                file: Pcm::Temp(NamedTempFile::new()?),
+                written: 0,
+            });
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        audio.levels(&tx);
+        assert!(matches!(rx.recv()?, Event::Levels(0.5, 1.0)));
+        let path = store.allocate("mp3")?;
+        let _cache = audio.protect(&path)?;
+        audio.tick(6, 60)?;
+        assert_eq!(audio.0[0].written, 4800);
+        drop(audio);
+        assert!(has_pending(tmp.path()));
+        recover(store.clone(), tx.clone())?;
+        assert!(!has_pending(tmp.path()));
+        let saved = tmp.path().join("音频_0002.flac");
+        assert!(saved.metadata()?.len() > 0);
+        recover(store.clone(), tx)?;
+        assert_eq!(store.get().next, 3);
         Ok(())
     }
     #[test]
@@ -432,8 +649,9 @@ mod tests {
                 rate,
                 queue: Arc::new(Mutex::new(input)),
                 stream: None,
+                system: false,
                 written: 0,
-                file: NamedTempFile::new()?,
+                file: Pcm::Temp(NamedTempFile::new()?),
             });
         }
         audio.flush_elapsed(Duration::from_secs(1))?;
@@ -474,7 +692,7 @@ mod tests {
             String::from_utf8_lossy(&probe.stdout).trim(),
             "44100,320000"
         );
-        audio.mux(&path, 30)?;
+        audio.mux(&path, 30, 30)?;
         let out = crate::engine::ffmpeg()?
             .args(["-v", "error", "-i"])
             .arg(path)

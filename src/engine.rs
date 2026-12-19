@@ -1,4 +1,4 @@
-use crate::{audio::Audio, desktop::Area};
+use crate::{audio::Audio, config::Config, desktop::Area};
 use std::{
     io::{self, Write},
     os::windows::process::CommandExt,
@@ -49,8 +49,23 @@ impl Encoder {
             Self::Cpu => "CPU · x264",
         }
     }
-    fn configure(self, cmd: &mut Command) {
-        cmd.args(["-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2"]);
+    fn configure(self, cmd: &mut Command, cfg: &Config) {
+        let scale = match cfg.resolution {
+            1 => "scale='min(1920,iw)':'min(1080,ih)':force_original_aspect_ratio=decrease,",
+            2 => "scale='min(1280,iw)':'min(720,ih)':force_original_aspect_ratio=decrease,",
+            _ => "",
+        };
+        cmd.args([
+            "-vf",
+            &format!("{scale}pad=ceil(iw/2)*2:ceil(ih/2)*2"),
+            "-g",
+            &(cfg.frames() * 2).to_string(),
+        ]);
+        let q = match cfg.quality {
+            1 => "17",
+            2 => "26",
+            _ => "21",
+        };
         let args: &[&str] = match self {
             Self::Nvenc => &[
                 "-c:v",
@@ -60,34 +75,40 @@ impl Encoder {
                 "-rc",
                 "vbr",
                 "-cq",
-                "21",
+                q,
                 "-b:v",
                 "0",
                 "-pix_fmt",
                 "yuv420p",
             ],
-            Self::Qsv => &[
+            Self::Qsv => &["-c:v", "h264_qsv", "-global_quality", q, "-pix_fmt", "nv12"],
+            Self::Amf => &[
                 "-c:v",
-                "h264_qsv",
-                "-global_quality",
-                "21",
+                "h264_amf",
+                "-rc",
+                "cqp",
+                "-qp_i",
+                match cfg.quality {
+                    1 => "15",
+                    2 => "24",
+                    _ => "19",
+                },
+                "-qp_p",
+                q,
                 "-pix_fmt",
                 "nv12",
             ],
-            Self::Amf => &[
-                "-c:v", "h264_amf", "-rc", "cqp", "-qp_i", "19", "-qp_p", "21", "-pix_fmt", "nv12",
-            ],
             Self::Cpu => &[
-                "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", q, "-pix_fmt", "yuv420p",
             ],
         };
         cmd.args(args);
     }
     // Test the actual dimensions and conversion path. Listing FFmpeg codecs alone
     // cannot detect missing drivers, unsupported sizes or exhausted GPU sessions.
-    fn probe(self, w: u32, h: u32) -> Result<bool> {
-        let mut cmd = raw_input(w, h)?;
-        self.configure(&mut cmd);
+    fn probe(self, w: u32, h: u32, cfg: &Config) -> Result<bool> {
+        let mut cmd = raw_input(w, h, cfg.frames())?;
+        self.configure(&mut cmd, cfg);
         let mut child = cmd.args(["-frames:v", "1", "-f", "null", "-"]).spawn()?;
         let sent = child
             .stdin
@@ -112,6 +133,8 @@ pub enum Event {
     Encoder(String),
     Time(u64),
     Usage(String),
+    Levels(f32, f32),
+    Notice(String),
     Saved(PathBuf),
     Error(String),
 }
@@ -165,7 +188,7 @@ pub fn ffmpeg() -> Result<Command> {
     cmd.creation_flags(0x08000000);
     Ok(cmd)
 }
-fn raw_input(w: u32, h: u32) -> Result<Command> {
+fn raw_input(w: u32, h: u32, fps: u64) -> Result<Command> {
     let mut cmd = ffmpeg()?;
     cmd.stdin(Stdio::piped()).stderr(Stdio::piped()).args([
         "-v",
@@ -178,7 +201,7 @@ fn raw_input(w: u32, h: u32) -> Result<Command> {
         "-video_size",
         &format!("{}x{}", w, h),
         "-framerate",
-        "30",
+        &fps.to_string(),
         "-i",
         "pipe:0",
     ]);
@@ -191,9 +214,18 @@ fn encode(
 ) -> Result<(PathBuf, std::process::Child)> {
     let ext = if encoder.is_none() { "png" } else { "mp4" };
     let path = dir.allocate(ext)?;
-    let mut cmd = raw_input(p.w, p.h)?;
+    let cfg = dir.get();
+    let mut cmd = raw_input(p.w, p.h, cfg.frames())?;
     if let Some(enc) = encoder {
-        enc.configure(&mut cmd);
+        enc.configure(&mut cmd, &cfg);
+        cmd.args([
+            "-movflags",
+            "+hybrid_fragmented",
+            "-frag_duration",
+            "2000000",
+            "-flush_packets",
+            "1",
+        ]);
     } else {
         cmd.args(["-frames:v", "1", "-pix_fmt", "rgb24", "-update", "1"]);
     }
@@ -283,22 +315,35 @@ pub fn run(
             tx.send(Event::Saved(snapshot(&dir, &first)?)).ok();
             return Ok(());
         }
-        let enc = Encoder::choose(options.encoder, |enc| enc.probe(first.w, first.h))?;
+        let cfg = dir.get();
+        let fps = cfg.frames();
+        let enc = Encoder::choose(options.encoder, |enc| enc.probe(first.w, first.h, &cfg))?;
+        let mut effects = crate::effects::Effects::new(&cfg, target, options.monitor, area)?;
         let mut audio = Audio::open(options.system, options.mic)?;
         let label = if enc == Encoder::Cpu && options.encoder != 4 {
             "硬件不可用，已回退 CPU · x264"
         } else {
             enc.label()
         };
-        tx.send(Event::Encoder(label.into())).ok();
+        tx.send(Event::Encoder(format!("{fps} FPS  ·  {label}")))
+            .ok();
         let (path, mut child) = encode(&dir, &first, Some(enc))?;
+        let cache = match audio.protect(&path) {
+            Ok(cache) => cache,
+            Err(e) => {
+                drop(child.stdin.take());
+                let _ = child.wait();
+                return Err(format!("无法创建恢复缓存 ({e})").into());
+            }
+        };
         audio.active(!paused);
         let mut input = child.stdin.take().unwrap();
 
         let mut count = 0u64;
         let mut next = Instant::now();
         let mut write = Ok(());
-        // WGC may not deliver new frames on a static desktop. Repeat the latest at 30 Hz.
+        // WGC may not deliver new frames on a static desktop. Repeat at the selected rate.
+        let mut effect_error = None;
         loop {
             if control.is_finished() {
                 break;
@@ -308,12 +353,19 @@ pub fn run(
                 break;
             }
             if !paused && Instant::now() >= next {
-                write = input.write_all(&p.data);
+                let frame = match effects.draw(&cfg, &p.data, p.w, p.h) {
+                    Ok(frame) => frame,
+                    Err(e) => {
+                        effect_error = Some(e);
+                        break;
+                    }
+                };
+                write = input.write_all(frame);
                 if write.is_err() {
                     break;
                 }
-                if count.is_multiple_of(30) {
-                    tx.send(Event::Time(count / 30)).ok();
+                if count.is_multiple_of(fps) {
+                    tx.send(Event::Time(count / fps)).ok();
                     let size = path.metadata().map(|m| m.len()).unwrap_or_default();
                     use std::os::windows::ffi::OsStrExt;
                     let folder: Vec<_> = path
@@ -339,11 +391,14 @@ pub fn run(
                     tx.send(Event::Usage(usage)).ok();
                 }
                 count += 1;
-                write = audio.tick(count.saturating_sub(3));
+                write = audio.tick(count.saturating_sub(fps / 10), fps);
+                if count.is_multiple_of((fps / 10).max(1)) {
+                    audio.levels(&tx);
+                }
                 if write.is_err() {
                     break;
                 }
-                next += Duration::from_nanos(1_000_000_000 / 30);
+                next += Duration::from_nanos(1_000_000_000 / fps);
             }
             let wait = if paused {
                 Duration::from_millis(100)
@@ -355,7 +410,8 @@ pub fn run(
                 Ok(Action::Pause(value)) => {
                     audio.active(!value);
                     if value {
-                        write = audio.tick(count);
+                        effects.pause();
+                        write = audio.tick(count, fps);
                         if write.is_err() {
                             break;
                         }
@@ -373,6 +429,7 @@ pub fn run(
                 _ => (),
             }
         }
+        drop(effects);
         audio.active(false);
         drop(input);
         finish(child)?;
@@ -381,9 +438,13 @@ pub fn run(
             return Err("没有录到视频帧".into());
         }
         audio
-            .mux(&path, count)
+            .mux(&path, count, fps)
             .map_err(|e| format!("声音合并失败，已保留无声视频 ({e})"))?;
+        cache.complete();
         tx.send(Event::Saved(path)).ok();
+        if let Some(e) = effect_error {
+            return Err(format!("摄像头中断，已保存已有录像 ({e})").into());
+        }
         Ok(())
     })();
     if control.is_finished() {
@@ -392,6 +453,121 @@ pub fn run(
         control.stop()?
     }
     result
+}
+
+#[test]
+fn encode_odd_size_and_snapshot() -> Result<()> {
+    let tmp = tempfile::Builder::new()
+        .prefix("轻录屏 编码测试")
+        .tempdir()?;
+    let store = crate::config::Store::test(tmp.path().to_owned());
+    let pixels = Pixels {
+        w: 321,
+        h: 201,
+        data: vec![127; 321 * 201 * 4],
+    };
+    let png = snapshot(&store, &pixels)?;
+    let (mp4, mut child) = encode(&store, &pixels, Some(Encoder::Cpu))?;
+    child.stdin.take().unwrap().write_all(&pixels.data)?;
+    finish(child)?;
+    for (path, expected) in [(png, "png,321,201"), (mp4, "h264,322,202")] {
+        let probe = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_name,width,height",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(path)
+            .output()?;
+        assert!(
+            probe.status.success(),
+            "{}",
+            String::from_utf8_lossy(&probe.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&probe.stdout).trim(), expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn scaled_video_uses_selected_frame_rate() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = crate::config::Store::test(tmp.path().to_owned());
+    store.save(Config {
+        fps: 1,
+        resolution: 2,
+        quality: 2,
+        ..store.get()
+    })?;
+    let pixels = Pixels {
+        w: 1600,
+        h: 900,
+        data: vec![0; 1600 * 900 * 4],
+    };
+    let (mp4, mut child) = encode(&store, &pixels, Some(Encoder::Cpu))?;
+    child.stdin.take().unwrap().write_all(&pixels.data)?;
+    finish(child)?;
+    let out = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=width,height,r_frame_rate",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(mp4)
+        .output()?;
+    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "1280,720,60/1");
+    Ok(())
+}
+
+#[test]
+fn interrupted_video_can_be_recovered() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let store = crate::config::Store::test(tmp.path().to_owned());
+    store.save(Config {
+        fps: 3,
+        quality: 1,
+        resolution: 2,
+        ..store.get()
+    })?;
+    let p = Pixels {
+        w: 160,
+        h: 96,
+        data: vec![64; 160 * 96 * 4],
+    };
+    let (path, mut child) = encode(&store, &p, Some(Encoder::Cpu))?;
+    let _cache = Audio::default().protect(&path)?;
+    let mut input = child.stdin.take().unwrap();
+    for i in 0..135 {
+        let mut data = p.data.clone();
+        data[1] = i;
+        input.write_all(&data)?;
+    }
+    child.kill()?;
+    child.wait()?;
+    drop(input);
+    let before = std::fs::read(&path)?;
+    let (tx, _) = std::sync::mpsc::channel();
+    crate::audio::recover(store, tx)?;
+    assert_eq!(std::fs::read(path)?, before);
+    let output = Command::new("ffprobe")
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_name,r_frame_rate",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(tmp.path().join("录制_0002.mp4"))
+        .output()?;
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "h264,15/1");
+    Ok(())
 }
 
 #[test]
@@ -412,7 +588,7 @@ fn encoder_priority() {
 fn gpu_probe() {
     let mut available = 0;
     for enc in [Encoder::Nvenc, Encoder::Qsv, Encoder::Amf, Encoder::Cpu] {
-        let ok = enc.probe(1919, 1079).unwrap();
+        let ok = enc.probe(1919, 1079, &Config::default()).unwrap();
         println!("{enc:?} {ok}");
         if enc == Encoder::Cpu {
             assert!(ok)

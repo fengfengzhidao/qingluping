@@ -41,6 +41,20 @@ fn fill(d: &Preferences, c: &Config) {
     d.set_directory(c.dir.to_string_lossy().as_ref().into());
     d.set_number(c.next.to_string().into());
     d.set_encoder(c.encoder);
+    d.set_quality(c.quality);
+    d.set_fps(c.fps);
+    d.set_resolution(c.resolution);
+    d.set_delay(c.delay);
+    d.set_clicks(c.clicks);
+    d.set_combos(c.combos);
+    d.set_key_style(c.key_style);
+    d.set_key_size(c.key_size);
+    d.set_key_duration(c.key_duration);
+    d.set_key_rows(c.key_rows);
+    d.set_camera(c.camera);
+    d.set_cam_size(c.cam_size);
+    d.set_to_tray(c.to_tray);
+    d.set_updates(c.updates);
     d.set_format(c.format);
     d.set_rate(c.rate);
     d.set_bitrate(c.bitrate);
@@ -73,6 +87,20 @@ fn apply(d: &Preferences, ui: &Panel, store: &Store, keys: &Keys) -> Result<(), 
         dir,
         next,
         encoder: d.get_encoder(),
+        quality: d.get_quality(),
+        fps: d.get_fps(),
+        resolution: d.get_resolution(),
+        delay: d.get_delay(),
+        clicks: d.get_clicks(),
+        combos: d.get_combos(),
+        key_style: d.get_key_style(),
+        key_size: d.get_key_size(),
+        key_duration: d.get_key_duration(),
+        key_rows: d.get_key_rows(),
+        camera: d.get_camera(),
+        cam_size: d.get_cam_size(),
+        to_tray: d.get_to_tray(),
+        updates: d.get_updates(),
         format: d.get_format(),
         rate: d.get_rate(),
         bitrate: d.get_bitrate(),
@@ -95,7 +123,11 @@ pub fn setup(
     keys: Rc<Keys>,
 ) -> Result<Preferences, slint::PlatformError> {
     let d = Preferences::new()?;
+    d.on_key_preview(crate::shortcut_overlay::preview);
     d.set_version(concat!("v", env!("CARGO_PKG_VERSION")).into());
+    if store.get().updates && !cfg!(test) {
+        crate::updates::check(ui, &d);
+    }
     let weak = d.as_weak();
     d.on_capture(move |text, ctrl, alt, shift| {
         let dialog = weak.unwrap();
@@ -129,6 +161,24 @@ pub fn setup(
         let Some(ui) = parent.upgrade() else { return };
         let d = weak.unwrap();
         match id {
+            6 => {
+                if let Err(e) = apply(&d, &ui, &store, &keys) {
+                    d.set_notice(e.into());
+                    return;
+                }
+                let _ = d.hide();
+                ui.set_editing(false);
+                ui.invoke_action(13);
+                return;
+            }
+            4 => {
+                crate::updates::check(&ui, &d);
+                return;
+            }
+            5 => {
+                crate::updates::open();
+                return;
+            }
             2 => {
                 if let Some(path) = rfd::FileDialog::new()
                     .set_directory(d.get_directory().as_str())

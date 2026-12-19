@@ -4,6 +4,9 @@
 
 ## 环境与运行
 
+- 每次修改程序后，自动关闭本仓库正在运行的旧测试实例，用 `cargo build --release` 更新固定测试入口 `target\release\qingluping.exe`，确认同目录有可用的精简版 `ffmpeg.exe`，再自动启动新版并核实进程路径和窗口，用户无需手动重开。仅在用户要求打包或发布时生成 ZIP。
+- 重启前核对进程路径和运行状态，优先正常退出。关闭主面板可能只是收起到托盘，需确认进程已退出。若正在录制、暂停、合并、恢复或保存，等任务结束再重启，不强制中断，也不关闭仓库外的实例。
+
 - 版本号以 Cargo.toml 的 package.version 为准，设置界面自动显示 v 前缀。用户要求打版本标签时，先按目标版本同步 Cargo.toml 和 Cargo.lock，验证并提交后再为该提交打对应的 vX.Y.Z 标签。
 
 - 项目面向 Windows，使用 Rust 2024、Slint、Windows Graphics Capture、CPAL/WASAPI 和外部 FFmpeg。默认在仓库根目录用 PowerShell 执行命令。

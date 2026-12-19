@@ -1143,6 +1143,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "font8x8"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "875488b8711a968268c7cf5d139578713097ca4635a76044e8fe8eedf831d07e"
+
+[[package]]
 name = "fontdb"
 version = "0.24.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3335,9 +3341,11 @@ checksum = "9d5207175643fe365c695fd1305b42d6092df342c55a9e9468fed7f65b6ad54f"
 
 [[package]]
 name = "qingluping"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
+ "ab_glyph",
  "cpal",
+ "font8x8",
  "raw-window-handle",
  "resvg",
  "rfd",

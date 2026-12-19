@@ -14,6 +14,20 @@ pub struct Config {
     pub dir: PathBuf,
     pub next: u64,
     pub encoder: i32,
+    pub quality: i32,
+    pub fps: i32,
+    pub resolution: i32,
+    pub delay: i32,
+    pub clicks: bool,
+    pub combos: bool,
+    pub key_style: i32,
+    pub key_size: i32,
+    pub key_duration: i32,
+    pub key_rows: i32,
+    pub camera: i32,
+    pub cam_size: i32,
+    pub to_tray: bool,
+    pub updates: bool,
 }
 impl Default for Config {
     fn default() -> Self {
@@ -24,6 +38,20 @@ impl Default for Config {
                 .join("轻录屏"),
             next: 1,
             encoder: 0,
+            quality: 0,
+            fps: 0,
+            resolution: 0,
+            delay: 0,
+            clicks: false,
+            combos: false,
+            key_style: 0,
+            key_size: 0,
+            key_duration: 0,
+            key_rows: 0,
+            camera: 0,
+            cam_size: 0,
+            to_tray: true,
+            updates: true,
             format: 0,
             rate: 0,
             bitrate: 1,
@@ -84,7 +112,7 @@ impl Store {
                 .next
                 .checked_add(1)
                 .ok_or_else(|| io::Error::other("请重新设置起始编号"))?;
-            if !path.try_exists()? {
+            if !path.try_exists()? && !path.with_extension(format!("{ext}.qlp")).try_exists()? {
                 self.save(c)?;
                 return Ok(path);
             }
@@ -122,6 +150,22 @@ fn numbering() -> io::Result<()> {
 }
 
 impl Config {
+    pub fn frames(&self) -> u64 {
+        match self.fps {
+            1 => 60,
+            2 => 24,
+            3 => 15,
+            _ => 30,
+        }
+    }
+    pub fn seconds(&self) -> u64 {
+        match self.delay {
+            1 => 3,
+            2 => 5,
+            3 => 10,
+            _ => 0,
+        }
+    }
     pub fn sample_rate(&self) -> u32 {
         match self.rate {
             1 => 44100,
@@ -141,6 +185,14 @@ impl Config {
 #[test]
 fn previous_settings() {
     let c: Config = serde_json::from_str(r#"{"next":37,"encoder":2}"#).unwrap();
+    assert_eq!(
+        c,
+        Config {
+            next: 37,
+            encoder: 2,
+            ..Default::default()
+        }
+    );
     assert_eq!(
         (c.next, c.encoder, c.sample_rate(), c.kbps()),
         (37, 2, 48000, 192)
