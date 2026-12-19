@@ -54,6 +54,8 @@ fn fill(d: &Preferences, c: &Config) {
     d.set_camera(c.camera);
     d.set_cam_size(c.cam_size);
     d.set_to_tray(c.to_tray);
+    d.set_auto_hide(c.auto_hide);
+    d.set_naming(c.naming.as_str().into());
     d.set_updates(c.updates);
     d.set_format(c.format);
     d.set_rate(c.rate);
@@ -82,7 +84,16 @@ fn apply(d: &Preferences, ui: &Panel, store: &Store, keys: &Keys) -> Result<(), 
         .ok()
         .filter(|n| (1..=9999999999).contains(n))
         .ok_or("编号范围为 1 至 9999999999")?;
+    let naming = d.get_naming().trim().to_owned();
+    crate::config::filename(&naming, "录制", next)?;
+    let previous = store.get();
     let config = Config {
+        auto_hide: d.get_auto_hide(),
+        naming,
+        volumes: previous.volumes,
+        echo_cancel: previous.echo_cancel,
+        noise_suppression: previous.noise_suppression,
+        auto_gain: previous.auto_gain,
         keys: [d.get_start(), d.get_pause(), d.get_photo()].map(|k| k.trim().to_owned()),
         dir,
         next,
@@ -123,6 +134,11 @@ pub fn setup(
     keys: Rc<Keys>,
 ) -> Result<Preferences, slint::PlatformError> {
     let d = Preferences::new()?;
+    d.on_example(|name, number| {
+        crate::config::filename(&name, "录制", number.parse().unwrap_or(1))
+            .map(|n| format!("示例  {n}.mp4").into())
+            .unwrap_or_else(|e| e.into())
+    });
     d.on_key_preview(crate::shortcut_overlay::preview);
     d.set_version(concat!("v", env!("CARGO_PKG_VERSION")).into());
     if store.get().updates && !cfg!(test) {

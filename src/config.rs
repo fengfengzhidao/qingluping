@@ -27,6 +27,12 @@ pub struct Config {
     pub camera: i32,
     pub cam_size: i32,
     pub to_tray: bool,
+    pub auto_hide: bool,
+    pub naming: String,
+    pub echo_cancel: bool,
+    pub noise_suppression: bool,
+    pub auto_gain: bool,
+    pub volumes: [u16; 2],
     pub updates: bool,
 }
 impl Default for Config {
@@ -51,6 +57,12 @@ impl Default for Config {
             camera: 0,
             cam_size: 0,
             to_tray: true,
+            auto_hide: true,
+            naming: "{类型}_{编号}".into(),
+            echo_cancel: true,
+            noise_suppression: true,
+            auto_gain: false,
+            volumes: [100, 100],
             updates: true,
             format: 0,
             rate: 0,
@@ -101,13 +113,14 @@ impl Store {
     pub fn allocate(&self, ext: &str) -> io::Result<PathBuf> {
         let mut c = self.get();
         let dir = self.folder()?;
-        let prefix = match ext {
+        let kind = match ext {
             "png" => "截图",
             "mp4" => "录制",
             _ => "音频",
         };
         loop {
-            let path = dir.join(format!("{prefix}_{:04}.{ext}", c.next));
+            let name = filename(&c.naming, kind, c.next).map_err(io::Error::other)?;
+            let path = dir.join(format!("{name}.{ext}"));
             c.next = c
                 .next
                 .checked_add(1)
@@ -185,6 +198,7 @@ impl Config {
 #[test]
 fn previous_settings() {
     let c: Config = serde_json::from_str(r#"{"next":37,"encoder":2}"#).unwrap();
+    assert!(c.echo_cancel && c.noise_suppression && !c.auto_gain);
     assert_eq!(
         c,
         Config {
@@ -197,4 +211,100 @@ fn previous_settings() {
         (c.next, c.encoder, c.sample_rate(), c.kbps()),
         (37, 2, 48000, 192)
     );
+}
+
+pub fn filename(template: &str, kind: &str, number: u64) -> Result<String, &'static str> {
+    let template = template.trim();
+    if template.is_empty() || template.encode_utf16().count() > 100 {
+        return Err("命名模板请填写 1～100 个字符");
+    }
+    if template
+        .chars()
+        .any(|c| c.is_control() || r#"<>:"/\|?*%"#.contains(c))
+    {
+        return Err("命名模板包含无效文件名字符或百分号");
+    }
+    let mut now = windows_sys::Win32::Foundation::SYSTEMTIME::default();
+    unsafe { windows_sys::Win32::System::SystemInformation::GetLocalTime(&mut now) };
+    let mut name = template
+        .replace("{类型}", kind)
+        .replace(
+            "{日期}",
+            &format!("{:04}-{:02}-{:02}", now.wYear, now.wMonth, now.wDay),
+        )
+        .replace(
+            "{时间}",
+            &format!("{:02}{:02}{:02}", now.wHour, now.wMinute, now.wSecond),
+        )
+        .replace("{编号}", &format!("{number:04}"));
+    if name.contains(['{', '}']) {
+        return Err("仅支持 {类型}、{日期}、{时间}、{编号}");
+    }
+    if !template.contains("{编号}") {
+        name.push_str(&format!("_{number:04}"));
+    }
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap()
+        .trim_end()
+        .to_ascii_uppercase();
+    if name.ends_with([' ', '.'])
+        || name.encode_utf16().count() > 240
+        || matches!(
+            stem.as_str(),
+            "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+        )
+        || stem
+            .strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT"))
+            .is_some_and(|n| n.chars().count() == 1 && "0123456789¹²³".contains(n))
+    {
+        return Err("文件名过长、为系统保留名称或以句点结尾");
+    }
+    Ok(name)
+}
+
+#[test]
+fn custom_names() -> io::Result<()> {
+    for bad in [
+        "",
+        "../test",
+        "C:\\例子",
+        "{未知}",
+        "nul.txt",
+        "{编号}.",
+        "a%04d",
+    ] {
+        assert!(filename(bad, "录制", 1).is_err());
+    }
+    assert_eq!(
+        filename("会议 {日期}_{时间}", "录制", 7)
+            .unwrap()
+            .chars()
+            .count(),
+        25
+    );
+    let tmp = tempfile::tempdir()?;
+    let store = Store::test(tmp.path().into());
+    let mut c = store.get();
+    c.naming = "课程 {类型}-{编号}".into();
+    c.volumes = [40, 85];
+    c.auto_hide = false;
+    store.save(c.clone())?;
+    assert_eq!(Store::test(tmp.path().into()).get(), c);
+    std::fs::create_dir(tmp.path().join("课程 录制-0001.mp4.qlp"))?;
+    assert_eq!(
+        store.allocate("mp4")?,
+        tmp.path().join("课程 录制-0002.mp4")
+    );
+    assert_eq!(
+        store.allocate("png")?,
+        tmp.path().join("课程 截图-0003.png")
+    );
+    assert_eq!(
+        store.allocate("wav")?,
+        tmp.path().join("课程 音频-0004.wav")
+    );
+    Ok(())
 }

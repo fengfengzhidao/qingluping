@@ -241,6 +241,9 @@ slint::slint! {
         in-out property <int> camera <=> camera-field.current-index;
         in-out property <int> cam-size <=> cam-size-field.current-index;
         in-out property <bool> to-tray <=> to-tray-field.checked;
+        in-out property <bool> auto-hide <=> hide-field.checked;
+        in-out property <string> naming <=> naming-field.text;
+        pure callback example(string,string) -> string;
         in-out property <bool> updates <=> updates-field.checked;
         icon: @image-url("../assets/logo.png"); title: "轻录屏设置"; width: 620px; height: 364px;
         background: #fafcff; default-font-family: "Microsoft YaHei UI";
@@ -319,15 +322,16 @@ slint::slint! {
                 CheckBox { x:20px; y:238px; text:"在录像左下角显示快捷键"; checked <=> root.combos; }
             }
             Rectangle {
-                visible: root.page==5;
+                visible: root.page==5; x:0px; y:0px; width:parent.width; height:parent.height;
                 Section { x:20px; y:20px; text:"通用设置"; }
                 Label { x:20px; y:64px; text:"录制倒计时"; }
                 delay-field := ComboBox { x:128px; y:56px; width:304px; height:34px; model:["立即开始","3 秒","5 秒","10 秒"]; }
                 to-tray-field := CheckBox { x:20px; y:106px; text:"关闭主面板时收起到系统托盘"; }
-                updates-field := CheckBox { x:20px; y:142px; text:"启动时自动检查 GitHub 更新"; }
-                Button { x:20px; y:182px; width:110px; height:32px; text:"检查更新"; clicked => {root.command(4);} }
-                Button { x:140px; y:182px; width:110px; height:32px; text:"发布页面"; clicked => {root.command(5);} }
-                Label { x:20px; y:230px; width:410px; text:root.update-status; overflow:elide; color:root.has-update ? #098673 : #597592; }
+                hide-field := CheckBox { x:20px; y:142px; text:"视频录制时自动最小化主面板，保存后恢复"; }
+                updates-field := CheckBox { x:20px; y:178px; text:"启动时自动检查 GitHub 更新"; }
+                Button { x:20px; y:212px; width:110px; height:32px; text:"检查更新"; clicked => {root.command(4);} }
+                Button { x:140px; y:212px; width:110px; height:32px; text:"发布页面"; clicked => {root.command(5);} }
+                Label { x:20px; y:247px; width:410px; text:root.update-status; overflow:elide; color:root.has-update ? #098673 : #597592; }
             }
             Rectangle {
                 visible: root.page==1;
@@ -354,14 +358,17 @@ slint::slint! {
             Rectangle {
                 visible: root.page==3;
                 Section { x: 20px; y: 20px; text: "文件保存"; }
-                Label { x: 20px; y: 62px; text: "保存目录"; }
-                dir := LineEdit { x: 20px; y: 88px; width: 324px; height: 34px; }
-                Button { x: 352px; y: 88px; width: 80px; height: 34px; text: "浏览…"; clicked => {root.command(2);} }
-                Label { x: 20px; y: 164px; text: "下个编号"; }
-                num := LineEdit { x: 128px; y: 156px; width: 130px; height: 34px; input-type: InputType.number; }
-                Button { x:274px; y:156px; width:158px; height:34px; text:"保存设置并恢复录制"; clicked => {root.command(6);} }
-                Label { x:20px; y:212px; text:"录像、录音和截图共用编号，自动跳过重名文件。"; color:#597592; }
-                Label { x:20px; y:238px; text:"恢复会扫描已保存的目录，另存新文件并保留原始数据。"; color:#597592; }
+                Label { x:20px; y:62px; text:"保存目录"; }
+                dir := LineEdit { x:102px; y:54px; width:248px; height:34px; }
+                Button { x:356px; y:54px; width:76px; height:34px; text:"浏览…"; clicked => {root.command(2);} }
+                Label { x:20px; y:106px; text:"命名模板"; }
+                naming-field := LineEdit { x:102px; y:98px; width:330px; height:34px; }
+                Label { x:20px; y:138px; text:"可用 {类型} {日期} {时间} {编号}，省略编号时自动追加"; color:#597592; }
+                Label { x:20px; y:163px; width:412px; text:root.example(root.naming,root.number); overflow:elide; color:#155aab; }
+                Label { x:20px; y:201px; text:"下个编号"; }
+                num := LineEdit { x:102px; y:193px; width:152px; height:34px; input-type: InputType.number; }
+                Button { x:264px; y:193px; width:168px; height:34px; text:"保存设置并恢复录制"; clicked => {root.command(6);} }
+                Label { x:20px; y:239px; text:"恢复会扫描已保存的目录，另存新文件并保留原始数据。"; color:#597592; }
             }
         }
         Label { x:16px; y:293px; width:586px; height:22px; text: root.notice; color: #c12c39; overflow: elide; }
@@ -489,6 +496,7 @@ fn load_mics(ui: &Panel, old: &Inputs) -> Inputs {
     inputs
 }
 struct Job {
+    restore_panel: bool,
     tx: mpsc::Sender<Action>,
     rx: mpsc::Receiver<Event>,
     handle: thread::JoinHandle<Result<(), String>>,
@@ -497,6 +505,13 @@ impl Job {
     fn send(&self, a: Action) {
         let _ = self.tx.send(a);
     }
+}
+fn minimize_for_recording(ui: &Panel) -> bool {
+    if ui.window().is_minimized() || tray::hidden(ui) {
+        return false;
+    }
+    ui.window().set_minimized(true);
+    true
 }
 fn show_outline(ui: &Panel, selected: bool) -> bool {
     selected && !ui.get_audio_only() && !ui.window().is_minimized() && !tray::hidden(ui)
@@ -510,7 +525,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let windows = Rc::new(RefCell::new(refresh(&ui, None, &[])));
     let unavailable = Rc::new(RefCell::new(Vec::<Target>::new()));
     let failed = unavailable.clone();
-    let inputs = RefCell::new(load_mics(&ui, &vec![]));
+    let inputs = Rc::new(RefCell::new(load_mics(&ui, &vec![])));
+    let preview_inputs = inputs.clone();
 
     let list = windows.clone();
     let area = Rc::new(std::cell::Cell::new(None));
@@ -545,6 +561,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let prompt_clock = prompt.clone_strong();
     let prompt_close = prompt.as_weak();
     let sound = sound_menu::SoundPicker::new()?;
+    let preview = Rc::new(RefCell::new(sound_menu::Preview::default()));
+    let live_preview = preview.clone();
+    let preview_store = store.clone();
     let popup = sound.as_weak();
     let monitor_popup = sound.as_weak();
     let exiting = Rc::new(std::cell::Cell::new(false));
@@ -632,13 +651,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if key != 10 && sound.window().is_visible() {
             let _ = sound.hide();
         }
+        if !sound.window().is_visible() {
+            preview
+                .borrow_mut()
+                .poll(&sound, &ui, &inputs.borrow(), &store);
+        }
         if key == 13 && !ui.get_busy() {
             let (tx, _) = mpsc::channel();
             let (events, rx) = mpsc::channel();
             let dir = store.clone();
             let handle =
                 thread::spawn(move || audio::recover(dir, events).map_err(|e| e.to_string()));
-            *active.borrow_mut() = Some(Job { tx, rx, handle });
+            *active.borrow_mut() = Some(Job {
+                tx,
+                rx,
+                handle,
+                restore_panel: false,
+            });
             ui.set_busy(true);
             ui.set_info("正在尝试恢复录制…".into());
             return;
@@ -672,6 +701,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             inputs.replace(updated);
             if let Err(e) = sound_menu::show(&sound, &ui) {
                 ui.set_info(format!("无法打开声音菜单 ({e})").into());
+            } else {
+                preview
+                    .borrow_mut()
+                    .poll(&sound, &ui, &inputs.borrow(), &store);
             }
             return;
         }
@@ -795,8 +828,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         } else {
             ui.get_system_audio()
         };
-        if audio_only && !system && mic_index <= 0 {
-            ui.set_info("请勾选系统声音或选择麦克风".into());
+        let [sys_vol, mic_vol] = store.get().volumes;
+        if audio_only && (!system || sys_vol == 0) && (mic_index <= 0 || mic_vol == 0) {
+            ui.set_info("请在声音菜单开启至少一路声音并调高音量".into());
             return;
         }
         let mic = match mic_index {
@@ -834,6 +868,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let (tx, commands) = mpsc::channel();
         let (events, rx) = mpsc::channel();
         let photo = key == 2;
+        let restore_panel =
+            !photo && !audio_only && store.get().auto_hide && minimize_for_recording(&ui);
         if !audio_only {
             border.prepare(show_outline(&ui, crop.is_some()));
         }
@@ -848,7 +884,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             .map_err(|e| e.to_string())
         });
-        *state = Some(Job { tx, rx, handle });
+        *state = Some(Job {
+            tx,
+            rx,
+            handle,
+            restore_panel,
+        });
         ui.set_busy(true);
         ui.set_recording(!photo);
         ui.set_paused(false);
@@ -900,6 +941,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let ui = weak.unwrap();
             if let Some(d) = monitor_popup.upgrade() {
                 sound_menu::close_if_inactive(&d);
+                live_preview
+                    .borrow_mut()
+                    .poll(&d, &ui, &preview_inputs.borrow(), &preview_store);
             }
             prompter::verify(&prompt_clock, &ui);
             instance.restore(&ui);
@@ -1033,9 +1077,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             prompt_clock.set_running(scroll_ready && ui.get_recording() && !ui.get_paused());
             if done {
-                if let Err(e) = state
-                    .take()
-                    .unwrap()
+                let finished = state.take().unwrap();
+                if let Err(e) = finished
                     .handle
                     .join()
                     .unwrap_or_else(|_| Err("录制线程异常退出".into()))
@@ -1045,6 +1088,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     if tray::hidden(&ui) {
                         desktop::restore_panel(&ui);
                     }
+                }
+                if finished.restore_panel
+                    && !exiting.get()
+                    && !tray::hidden(&ui)
+                    && ui.window().is_minimized()
+                {
+                    desktop::restore_panel(&ui);
                 }
                 if exiting.get() {
                     let _ = slint::quit_event_loop();
@@ -1146,6 +1196,8 @@ fn record_own_panel() {
     dialog.set_fps(1);
     dialog.set_resolution(1);
     dialog.set_quality(1);
+    dialog.set_auto_hide(false);
+    dialog.set_naming("课程_{日期}_{编号}".into());
     dialog.set_delay(2);
     dialog.set_clicks(true);
     dialog.set_combos(true);
@@ -1180,6 +1232,8 @@ fn record_own_panel() {
         ),
         (60, 5, 2, 2, 1, 1)
     );
+    assert!(!changed.auto_hide);
+    assert_eq!(changed.naming, "课程_{日期}_{编号}");
     assert!(changed.clicks && changed.combos);
     assert_eq!(
         (
@@ -1296,6 +1350,9 @@ fn record_own_panel() {
     let verified = Rc::new(std::cell::Cell::new(false));
     let restored = verified.clone();
     let picker = sound_menu::SoundPicker::new().unwrap();
+    let meters = RefCell::new(sound_menu::Preview::default());
+    let temp = tempfile::tempdir().unwrap();
+    let meter_store = config::Store::test(temp.path().into());
     let stage = std::cell::Cell::new(0);
     timer.start(
         slint::TimerMode::Repeated,
@@ -1333,7 +1390,6 @@ fn record_own_panel() {
                                 && w.title().unwrap_or_default() == "轻录屏"
                         })
                         .unwrap();
-                    use windows_sys::Win32::UI::WindowsAndMessaging::{SW_MINIMIZE, ShowWindow};
                     assert!(desktop::available(&panel));
                     let simulated = RefCell::new(vec![panel]);
                     ui.set_targets(ModelRc::new(VecModel::from(vec![
@@ -1352,15 +1408,14 @@ fn record_own_panel() {
                     );
                     refresh(&ui, None, &[]);
                     ui.set_info("".into());
-                    unsafe {
-                        ShowWindow(panel.as_raw_hwnd(), SW_MINIMIZE);
-                    }
+                    assert!(minimize_for_recording(&ui));
                     assert!(!desktop::available(&panel));
                     assert!(desktop::listed(&panel));
                 }
                 2 => {
                     test_frame.show(show_outline(&ui, true).then_some(outline::Mode::Edit));
                     assert!(!test_frame.visible());
+                    assert!(!minimize_for_recording(&ui));
                     test_frame.prepare(show_outline(&ui, true));
                     assert!(!test_frame.visible());
                     let mut test_tray = tray::Tray::default();
@@ -1377,6 +1432,9 @@ fn record_own_panel() {
                     test_frame.show(None);
                     restored.set(true);
                     sound_menu::show(&picker, &ui).unwrap();
+                    meters
+                        .borrow_mut()
+                        .poll(&picker, &ui, &devices, &meter_store);
                 }
                 _ => (),
             }
@@ -1385,14 +1443,63 @@ fn record_own_panel() {
             }
             match i {
                 4 => {
+                    assert!(
+                        picker.get_echo_cancel()
+                            && picker.get_noise_suppression()
+                            && !picker.get_auto_gain()
+                    );
+                    for i in 0..3 {
+                        let h = picker
+                            .window()
+                            .size()
+                            .to_logical(picker.window().scale_factor())
+                            .height;
+                        let position = slint::LogicalPosition::new(266., h - 85. + 31. * i as f32);
+                        picker.window().dispatch_event(WindowEvent::PointerPressed {
+                            position,
+                            button: PointerEventButton::Left,
+                        });
+                        picker
+                            .window()
+                            .dispatch_event(WindowEvent::PointerReleased {
+                                position,
+                                button: PointerEventButton::Left,
+                            });
+                    }
+                    picker.set_system_volume(75.);
+                    picker.set_mic_volume(110.);
                     sound_menu::test_sequence(&picker);
+                    meters
+                        .borrow_mut()
+                        .poll(&picker, &ui, &devices, &meter_store);
+                    assert_eq!(meter_store.get().volumes, [75, 110]);
                     ui.set_audio_only(true);
                     sound_menu::show(&picker, &ui).unwrap();
+                    meters
+                        .borrow_mut()
+                        .poll(&picker, &ui, &devices, &meter_store);
                     assert!(ui.get_sound_system());
                     assert_eq!(ui.get_sound_mic(), 0);
                     assert!(!show_outline(&ui, true));
                 }
-                6 => sound_menu::test_sequence(&picker),
+                6 => {
+                    meters
+                        .borrow_mut()
+                        .poll(&picker, &ui, &devices, &meter_store);
+                    assert!(
+                        !picker.get_echo_cancel()
+                            && !picker.get_noise_suppression()
+                            && picker.get_auto_gain()
+                    );
+                    picker.set_echo_cancel(true);
+                    picker.set_noise_suppression(true);
+                    picker.set_auto_gain(false);
+                    assert_eq!(picker.get_system_volume(), 75.);
+                    sound_menu::test_sequence(&picker);
+                    meters
+                        .borrow_mut()
+                        .poll(&picker, &ui, &devices, &meter_store);
+                }
                 13 => ui.set_audio_only(false),
                 10 | 16 | 36 => {
                     tx.send(Action::Photo).ok();

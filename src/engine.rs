@@ -319,7 +319,7 @@ pub fn run(
         let fps = cfg.frames();
         let enc = Encoder::choose(options.encoder, |enc| enc.probe(first.w, first.h, &cfg))?;
         let mut effects = crate::effects::Effects::new(&cfg, target, options.monitor, area)?;
-        let mut audio = Audio::open(options.system, options.mic)?;
+        let mut audio = Audio::open(options.system, options.mic, &cfg)?;
         let label = if enc == Encoder::Cpu && options.encoder != 4 {
             "硬件不可用，已回退 CPU · x264"
         } else {

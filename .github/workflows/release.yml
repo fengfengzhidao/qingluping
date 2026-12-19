@@ -77,7 +77,7 @@ jobs:
         run: |
           $name = "qingluping-$env:GITHUB_REF_NAME-windows-x64"
           New-Item -ItemType Directory -Path $name
-          Copy-Item target\release\qingluping.exe, README.md, "$env:FFMPEG_DIR\bin\ffmpeg.exe" $name
+          Copy-Item target\release\qingluping.exe, README.md, Sonora-LICENSE.txt, "$env:FFMPEG_DIR\bin\ffmpeg.exe" $name
           Copy-Item "$env:FFMPEG_DIR\LICENSE" "$name\FFmpeg-LICENSE.txt"
           Copy-Item "$env:FFMPEG_DIR\README.txt" "$name\FFmpeg-README.txt"
           Compress-Archive -Path $name -DestinationPath "$name.zip"
