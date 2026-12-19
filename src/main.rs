@@ -80,7 +80,7 @@ slint::slint! {
         in property <string> usage: "准备录制";
         in property <string> info: "";
         callback action(int);
-        callback picked(int,int,int,int);
+        callback picked();
         in property <bool> picking;
         in property <int> countdown;
         in property <float> system-level;
@@ -395,9 +395,13 @@ fn windows_for_capture(failed: &[Target]) -> Vec<Target> {
         })
         .collect()
 }
-fn refresh(ui: &Panel, area: Option<desktop::Area>, failed: &[Target]) -> Vec<Target> {
+fn refresh(ui: &Panel, area: Option<desktop::Region>, failed: &[Target]) -> Vec<Target> {
     let mut labels = vec![SharedString::from("主显示器  ·  全屏")];
-    if let Some(desktop::Area(x, y, w, h)) = area {
+    if let Some(desktop::Region {
+        area: desktop::Area(x, y, w, h),
+        ..
+    }) = area
+    {
         labels.push(format!("选区 {w} × {h}  ({x}, {y})").into());
     }
     let list = windows_for_capture(failed);
@@ -410,7 +414,7 @@ fn refresh(ui: &Panel, area: Option<desktop::Area>, failed: &[Target]) -> Vec<Ta
 // selection must never silently switch the next hotkey to full-screen capture.
 fn prune(
     ui: &Panel,
-    area: Option<desktop::Area>,
+    area: Option<desktop::Region>,
     windows: &RefCell<Vec<Target>>,
     failed: &[Target],
 ) {
@@ -610,17 +614,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let picked_area = area.clone();
     let picked_windows = windows.clone();
     let ignored = failed.clone();
-    ui.on_picked(move |x, y, w, h| {
+    let (pick_tx, pick_rx) = mpsc::channel();
+    ui.on_picked(move || {
         let Some(ui) = parent.upgrade() else { return };
         ui.set_picking(false);
         ui.set_busy(false);
-        if w > 0 && h > 0 {
-            let a = desktop::Area(x as u32, y as u32, w as u32, h as u32);
-            picked_area.set(Some(a));
-            picked_windows.replace(refresh(&ui, Some(a), &ignored.borrow()));
-            ui.set_info("".into());
-        } else if w < 0 {
-            ui.set_info("无法框选，请重试".into());
+        match pick_rx.try_recv() {
+            Ok(Ok(Some(a))) => {
+                picked_area.set(Some(a));
+                picked_windows.replace(refresh(&ui, Some(a), &ignored.borrow()));
+                ui.set_info("".into());
+            }
+            Ok(Ok(None)) => (),
+            _ => ui.set_info("无法框选，请重试".into()),
         }
         desktop::restore_panel(&ui);
     });
@@ -754,16 +760,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ui.set_busy(true);
             ui.set_picking(true);
             let parent = ui.as_weak();
+            let picked = pick_tx.clone();
             thread::spawn(move || {
-                let result = std::panic::catch_unwind(desktop::select);
+                let result = std::panic::catch_unwind(desktop::select)
+                    .unwrap_or_else(|_| Err(std::io::Error::other("框选异常")));
+                let _ = picked.send(result);
                 // Wake the UI directly: background windows may throttle their timers.
-                let _ = parent.upgrade_in_event_loop(move |ui| match result {
-                    Ok(Ok(Some(desktop::Area(x, y, w, h)))) => {
-                        ui.invoke_picked(x as i32, y as i32, w as i32, h as i32)
-                    }
-                    Ok(Ok(None)) => ui.invoke_picked(0, 0, 0, 0),
-                    _ => ui.invoke_picked(0, 0, -1, 0),
-                });
+                let _ = parent.upgrade_in_event_loop(|ui| ui.invoke_picked());
             });
             return;
         }
@@ -817,7 +820,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return;
         }
         let offset = 1 + i32::from(area.get().is_some());
-        let crop = if index == 1 { area.get() } else { None };
+        let region = if index == 1 { area.get() } else { None };
+        let crop = region.map(|r| r.area);
         let mic_index = if audio_only {
             ui.get_sound_mic()
         } else {
@@ -849,7 +853,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             system,
             mic,
             encoder: ui.get_encoder(),
-            monitor: if index == 0 { monitor.get() } else { None },
+            monitor: if index == 0 {
+                monitor.get()
+            } else {
+                region.map(|r| r.monitor)
+            },
         };
         let target = if index < offset {
             None
@@ -1026,7 +1034,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let current = selected_area.get();
             let selected = ui.get_selected() == 1 && current.is_some() && !ui.get_picking();
             if selected && current != displayed_area.get() {
-                if let Some(desktop::Area(x, y, w, h)) = current {
+                if let Some(desktop::Region {
+                    area: desktop::Area(x, y, w, h),
+                    ..
+                }) = current
+                {
                     use slint::Model;
                     let labels = ui.get_targets();
                     if let Some(model) = labels.as_any().downcast_ref::<VecModel<SharedString>>() {
@@ -1345,7 +1357,11 @@ fn record_own_panel() {
     let timer = slint::Timer::default();
     let weak = ui.as_weak();
     let tick = std::cell::Cell::new(0);
-    let test_area = Rc::new(std::cell::Cell::new(Some(desktop::Area(30, 30, 220, 130))));
+    let test_region = desktop::Region {
+        monitor: windows_capture::monitor::Monitor::primary().unwrap(),
+        area: desktop::Area(30, 30, 220, 130),
+    };
+    let test_area = Rc::new(std::cell::Cell::new(Some(test_region)));
     let test_frame = outline::Outline::new(test_area.clone()).unwrap();
     let verified = Rc::new(std::cell::Cell::new(false));
     let restored = verified.clone();
@@ -1428,7 +1444,7 @@ fn record_own_panel() {
                 3 => {
                     test_frame.show(show_outline(&ui, true).then_some(outline::Mode::Edit));
                     assert!(test_frame.visible());
-                    assert_eq!(test_area.get(), Some(desktop::Area(30, 30, 220, 130)));
+                    assert_eq!(test_area.get(), Some(test_region));
                     test_frame.show(None);
                     restored.set(true);
                     sound_menu::show(&picker, &ui).unwrap();

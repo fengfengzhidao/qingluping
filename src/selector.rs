@@ -1,6 +1,6 @@
 use crate::{
     Chooser, Panel, Target, WindowRow,
-    desktop::{self, Area},
+    desktop::{self, Area, Region},
 };
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use slint::{ComponentHandle, Model, ModelRc, VecModel};
@@ -247,7 +247,7 @@ impl Selector {
             _timer: timer,
         })
     }
-    pub fn open(&self, ui: &Panel, area: Option<Area>, list: &[Target], failed: &[Target]) {
+    pub fn open(&self, ui: &Panel, area: Option<Region>, list: &[Target], failed: &[Target]) {
         let offset = 1 + usize::from(area.is_some());
         let active = (ui.get_selected() as usize)
             .checked_sub(offset)
@@ -256,9 +256,14 @@ impl Selector {
 
         self.dialog.set_notice("".into());
         self.dialog.set_region(
-            area.map(|Area(_, _, w, h)| format!("选区 {w} × {h}"))
-                .unwrap_or_default()
-                .into(),
+            area.map(
+                |Region {
+                     area: Area(_, _, w, h),
+                     ..
+                 }| format!("选区 {w} × {h}"),
+            )
+            .unwrap_or_default()
+            .into(),
         );
         populate(
             &self.dialog,
@@ -275,7 +280,7 @@ impl Selector {
     pub fn attach(
         &self,
         ui: &Panel,
-        area: Rc<Cell<Option<Area>>>,
+        area: Rc<Cell<Option<Region>>>,
         list: Rc<RefCell<Vec<Target>>>,
         failed: Rc<RefCell<Vec<Target>>>,
     ) {

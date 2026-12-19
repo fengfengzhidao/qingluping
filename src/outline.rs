@@ -1,4 +1,4 @@
-use crate::desktop::Area;
+use crate::desktop::{Area, Region, bounds};
 use std::{cell::Cell, io, ptr::null_mut, rc::Rc};
 use windows_sys::{
     Win32::{
@@ -25,14 +25,14 @@ struct Drag {
     dy: i32,
 }
 struct State {
-    area: Rc<Cell<Option<Area>>>,
+    area: Rc<Cell<Option<Region>>>,
     mode: Cell<Mode>,
     drag: Cell<Option<Drag>>,
 }
 pub struct Outline {
     hwnd: HWND,
     state: Box<State>,
-    last: Cell<Option<(Area, Mode)>>,
+    last: Cell<Option<(Region, Mode, i32, i32)>>,
     excluded: bool,
 }
 impl Drop for Outline {
@@ -44,7 +44,7 @@ impl Drop for Outline {
     }
 }
 impl Outline {
-    pub fn new(area: Rc<Cell<Option<Area>>>) -> io::Result<Self> {
+    pub fn new(area: Rc<Cell<Option<Region>>>) -> io::Result<Self> {
         let state = Box::new(State {
             area,
             mode: Cell::new(Mode::Edit),
@@ -90,12 +90,18 @@ impl Outline {
         unsafe { IsWindowVisible(self.hwnd) != 0 }
     }
     pub fn show(&self, mode: Option<Mode>) {
-        let next = self.state.area.get().zip(mode);
+        let next = self.state.area.get().zip(mode).and_then(|(region, m)| {
+            let screen = bounds(region.monitor)?;
+            let Area(x, y, w, h) = region.area;
+            (x + w <= (screen.right - screen.left) as u32
+                && y + h <= (screen.bottom - screen.top) as u32)
+                .then_some((region, m, screen.left, screen.top))
+        });
         if self.last.replace(next) == next {
             return;
         }
         unsafe {
-            if let Some((area, m)) = next
+            if let Some((region, m, left, top)) = next
                 && (m == Mode::Edit || self.excluded)
             {
                 self.state.mode.set(m);
@@ -105,7 +111,7 @@ impl Outline {
                         ReleaseCapture();
                     }
                 }
-                layout(self.hwnd, area, m);
+                layout(self.hwnd, region.area, m, left, top);
             } else {
                 ShowWindow(self.hwnd, SW_HIDE);
             }
@@ -127,7 +133,7 @@ fn handles(w: i32, h: i32) -> impl Iterator<Item = (i32, i32, i32, i32)> {
             .map(move |dy| (dx, dy, B + (dx + 1) * w / 2, B + (dy + 1) * h / 2))
     })
 }
-fn layout(hwnd: HWND, Area(x, y, w, h): Area, mode: Mode) {
+fn layout(hwnd: HWND, Area(x, y, w, h): Area, mode: Mode, left: i32, top: i32) {
     let (w, h) = (w as i32, h as i32);
     unsafe {
         // The captured rectangle is a physical hole in the window, even without WDA.
@@ -151,8 +157,8 @@ fn layout(hwnd: HWND, Area(x, y, w, h): Area, mode: Mode) {
         SetWindowPos(
             hwnd,
             HWND_TOPMOST,
-            x as i32 - B,
-            y as i32 - B,
+            left + x as i32 - B,
+            top + y as i32 - B,
             w + 2 * B,
             h + 2 * B,
             SWP_NOACTIVATE | SWP_SHOWWINDOW,
@@ -192,9 +198,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
         let Some(state) = ptr.as_ref() else {
             return DefWindowProcW(hwnd, msg, wp, lp);
         };
-        let Some(area @ Area(x, y, w, h)) = state.area.get() else {
+        let Some(region) = state.area.get() else {
             return DefWindowProcW(hwnd, msg, wp, lp);
         };
+        let area @ Area(x, y, w, h) = region.area;
         let mode = state.mode.get();
         match msg {
             WM_PAINT => {
@@ -255,8 +262,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
             }
             WM_MOUSEACTIVATE => MA_NOACTIVATE as isize,
             WM_SETCURSOR | WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP if mode == Mode::Edit => {
+                let Some(screen) = bounds(region.monitor) else {
+                    return 0;
+                };
                 let mut point = POINT::default();
                 GetCursorPos(&mut point);
+                point.x -= screen.left;
+                point.y -= screen.top;
                 let edge = |pos: i32, start: u32, size: u32| {
                     if (pos - start as i32).abs() <= 6 {
                         -1
@@ -290,12 +302,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> 
                     let a = moved(
                         d,
                         point,
-                        GetSystemMetrics(SM_CXSCREEN),
-                        GetSystemMetrics(SM_CYSCREEN),
+                        screen.right - screen.left,
+                        screen.bottom - screen.top,
                     );
                     if a != area {
-                        state.area.set(Some(a));
-                        layout(hwnd, a, mode);
+                        state.area.set(Some(Region { area: a, ..region }));
+                        layout(hwnd, a, mode, screen.left, screen.top);
                     }
                     if msg == WM_LBUTTONUP {
                         state.drag.set(None);
@@ -349,7 +361,11 @@ fn capture_excludes_outline() {
         );
         assert!(!card.is_null());
         UpdateWindow(card);
-        let frame = Outline::new(Rc::new(Cell::new(Some(Area(130, 130, 280, 180))))).unwrap();
+        let region = Region {
+            monitor: windows_capture::monitor::Monitor::primary().unwrap(),
+            area: Area(130, 130, 280, 180),
+        };
+        let frame = Outline::new(Rc::new(Cell::new(Some(region)))).unwrap();
         frame.show(Some(Mode::Edit));
         assert!(IsWindowVisible(frame.hwnd) != 0);
         assert_eq!(WindowFromPoint(POINT { x: 270, y: 220 }), frame.hwnd);

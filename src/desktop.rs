@@ -1,4 +1,5 @@
 use std::{io, ptr::null_mut};
+use windows_capture::monitor::Monitor;
 use windows_sys::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
@@ -63,17 +64,50 @@ impl Instance {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Area(pub u32, pub u32, pub u32, pub u32);
-impl Area {
-    fn between(a: POINT, b: POINT) -> Option<Self> {
-        let w = a.x.abs_diff(b.x);
-        let h = a.y.abs_diff(b.y);
-        (w >= 8 && h >= 8).then_some(Self(a.x.min(b.x) as u32, a.y.min(b.y) as u32, w, h))
+// WGC crops are monitor-local physical pixels. Only Win32 window placement
+// and cursor positions use signed virtual-desktop coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Region {
+    pub monitor: Monitor,
+    pub area: Area,
+}
+pub fn bounds(monitor: Monitor) -> Option<RECT> {
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    (unsafe { GetMonitorInfoW(monitor.as_raw_hmonitor(), &mut info) } != 0)
+        .then_some(info.rcMonitor)
+}
+
+#[derive(Clone, Copy)]
+struct Screen {
+    monitor: Monitor,
+    rect: RECT,
+}
+impl Screen {
+    fn between(self, a: POINT, b: POINT) -> Option<Region> {
+        let r = self.rect;
+        let x = b.x.clamp(r.left, r.right);
+        let y = b.y.clamp(r.top, r.bottom);
+        let w = a.x.abs_diff(x);
+        let h = a.y.abs_diff(y);
+        (w >= 8 && h >= 8).then_some(Region {
+            monitor: self.monitor,
+            area: Area(
+                (a.x.min(x) - r.left) as u32,
+                (a.y.min(y) - r.top) as u32,
+                w,
+                h,
+            ),
+        })
     }
 }
 #[derive(Default)]
 struct Selection {
-    start: Option<POINT>,
-    area: Option<Area>,
+    screens: Vec<Screen>,
+    start: Option<(Screen, POINT)>,
+    area: Option<Region>,
     done: bool,
 }
 
@@ -85,7 +119,7 @@ unsafe extern "system" fn picker(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             return DefWindowProcW(hwnd, msg, wp, lp);
         }
         match msg {
-            WM_CLOSE | WM_KILLFOCUS => {
+            WM_CLOSE | WM_KILLFOCUS | WM_DISPLAYCHANGE => {
                 (*ptr).area = None;
                 (*ptr).done = true;
             }
@@ -94,18 +128,21 @@ unsafe extern "system" fn picker(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                 (*ptr).done = true;
             }
             WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP => {
-                let mut r = RECT::default();
-                GetClientRect(hwnd, &mut r);
-                let p = POINT {
-                    x: (lp as i16 as i32).clamp(0, r.right),
-                    y: ((lp >> 16) as i16 as i32).clamp(0, r.bottom),
+                let mut p = POINT {
+                    x: lp as i16 as i32,
+                    y: (lp >> 16) as i16 as i32,
                 };
+                ClientToScreen(hwnd, &mut p);
                 if msg == WM_LBUTTONDOWN {
-                    (*ptr).start = Some(p);
+                    let Some(screen) = (*ptr).screens.iter().find(|s| PtInRect(&s.rect, p) != 0)
+                    else {
+                        return 0;
+                    };
+                    (*ptr).start = Some((*screen, p));
                     SetCapture(hwnd);
                 }
-                if let Some(a) = (*ptr).start {
-                    (*ptr).area = Area::between(a, p);
+                if let Some((screen, a)) = (*ptr).start {
+                    (*ptr).area = screen.between(a, p);
                     InvalidateRect(hwnd, null_mut(), 0);
                     if msg == WM_LBUTTONUP {
                         (*ptr).done = true;
@@ -122,12 +159,22 @@ unsafe extern "system" fn picker(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                 FillRect(dc, &r, brush);
                 DeleteObject(brush);
                 let mut label = "拖动鼠标框选录制区域    ·    Esc 取消".to_string();
-                if let Some(Area(x, y, w, h)) = (*ptr).area {
+                if let Some(Region {
+                    area: Area(x, y, w, h),
+                    ..
+                }) = (*ptr).area
+                    && let Some((screen, _)) = (*ptr).start
+                {
+                    let mut origin = POINT {
+                        x: screen.rect.left + x as i32,
+                        y: screen.rect.top + y as i32,
+                    };
+                    ScreenToClient(hwnd, &mut origin);
                     let mut rect = RECT {
-                        left: x as i32,
-                        top: y as i32,
-                        right: (x + w) as i32,
-                        bottom: (y + h) as i32,
+                        left: origin.x,
+                        top: origin.y,
+                        right: origin.x + w as i32,
+                        bottom: origin.y + h as i32,
                     };
                     let key = CreateSolidBrush(0xff00ff);
                     FillRect(dc, &rect, key);
@@ -143,7 +190,14 @@ unsafe extern "system" fn picker(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
                 SetBkMode(dc, TRANSPARENT as i32);
                 SetTextColor(dc, 0xffffff);
                 let txt: Vec<u16> = label.encode_utf16().collect();
-                TextOutW(dc, 32, 32, txt.as_ptr(), txt.len() as i32);
+                for screen in &(*ptr).screens {
+                    let mut p = POINT {
+                        x: screen.rect.left,
+                        y: screen.rect.top,
+                    };
+                    ScreenToClient(hwnd, &mut p);
+                    TextOutW(dc, p.x + 32, p.y + 32, txt.as_ptr(), txt.len() as i32);
+                }
                 EndPaint(hwnd, &ps);
             }
             _ => return DefWindowProcW(hwnd, msg, wp, lp),
@@ -151,7 +205,7 @@ unsafe extern "system" fn picker(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         0
     }
 }
-pub fn select() -> io::Result<Option<Area>> {
+pub fn select() -> io::Result<Option<Region>> {
     unsafe {
         let module = GetModuleHandleW(null_mut());
         let class = WNDCLASSW {
@@ -162,16 +216,32 @@ pub fn select() -> io::Result<Option<Area>> {
             ..Default::default()
         };
         RegisterClassW(&class);
-        let mut state = Selection::default();
+        let screens = Monitor::enumerate()
+            .map_err(io::Error::other)?
+            .into_iter()
+            .filter_map(|monitor| {
+                Some(Screen {
+                    monitor,
+                    rect: bounds(monitor)?,
+                })
+            })
+            .collect::<Vec<_>>();
+        if screens.is_empty() {
+            return Err(io::Error::other("未找到可用显示器"));
+        }
+        let mut state = Selection {
+            screens,
+            ..Default::default()
+        };
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW,
             class.lpszClassName,
             w!("框选录制区域"),
             WS_POPUP,
-            0,
-            0,
-            GetSystemMetrics(SM_CXSCREEN),
-            GetSystemMetrics(SM_CYSCREEN),
+            GetSystemMetrics(SM_XVIRTUALSCREEN),
+            GetSystemMetrics(SM_YVIRTUALSCREEN),
+            GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            GetSystemMetrics(SM_CYVIRTUALSCREEN),
             null_mut(),
             null_mut(),
             module,
@@ -199,6 +269,31 @@ pub fn select() -> io::Result<Option<Area>> {
 }
 
 #[test]
+fn secondary_screen_crop() {
+    let screen = Screen {
+        monitor: Monitor::from_raw_hmonitor(std::ptr::dangling_mut()),
+        rect: RECT {
+            left: -1600,
+            top: -200,
+            right: 0,
+            bottom: 700,
+        },
+    };
+    let start = POINT { x: -300, y: 100 };
+    let crop = screen.between(start, POINT { x: -1500, y: -150 }).unwrap();
+    assert_eq!(crop.monitor, screen.monitor);
+    assert_eq!(crop.area, Area(100, 50, 1200, 250));
+    assert_eq!(
+        screen
+            .between(start, POINT { x: 200, y: 1000 })
+            .unwrap()
+            .area,
+        Area(1300, 300, 300, 600)
+    );
+    assert!(screen.between(start, POINT { x: -305, y: 200 }).is_none());
+}
+
+#[test]
 #[ignore = "requires an interactive Windows desktop"]
 fn picker_drag() {
     use std::thread;
@@ -209,14 +304,25 @@ fn picker_drag() {
             let mut id = 0;
             GetWindowThreadProcessId(h, &mut id);
             if id == std::process::id() && IsWindowVisible(h) != 0 {
-                PostMessageW(h, WM_LBUTTONDOWN, 1, 400 | (350 << 16));
-                PostMessageW(h, WM_MOUSEMOVE, 1, 60 | (80 << 16));
-                PostMessageW(h, WM_LBUTTONUP, 0, 60 | (80 << 16));
+                let pos = |x, y| {
+                    let mut p = POINT { x, y };
+                    ScreenToClient(h, &mut p);
+                    p.x as isize | ((p.y as isize) << 16)
+                };
+                PostMessageW(h, WM_LBUTTONDOWN, 1, pos(400, 350));
+                PostMessageW(h, WM_MOUSEMOVE, 1, pos(60, 80));
+                PostMessageW(h, WM_LBUTTONUP, 0, pos(60, 80));
                 return;
             }
         }
     });
-    assert_eq!(select().unwrap(), Some(Area(60, 80, 340, 270)));
+    assert_eq!(
+        select().unwrap(),
+        Some(Region {
+            monitor: Monitor::primary().unwrap(),
+            area: Area(60, 80, 340, 270)
+        })
+    );
     sender.join().unwrap();
 }
 

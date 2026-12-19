@@ -109,7 +109,7 @@ impl Store {
         fs::create_dir_all(&dir)?;
         Ok(dir)
     }
-    // A single recording worker allocates names for both video and in-session screenshots.
+    // Reserve the video name before starting the single screenshot writer.
     pub fn allocate(&self, ext: &str) -> io::Result<PathBuf> {
         let mut c = self.get();
         let dir = self.folder()?;

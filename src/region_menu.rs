@@ -1,4 +1,8 @@
-use crate::{Panel, desktop::Area, sound_menu::Menu};
+use crate::{
+    Panel,
+    desktop::{Area, Region},
+    sound_menu::Menu,
+};
 use windows_capture::monitor::Monitor;
 use windows_sys::Win32::UI::WindowsAndMessaging::{MF_CHECKED, MF_SEPARATOR, MF_STRING};
 
@@ -6,10 +10,10 @@ pub enum Choice {
     Screen(Monitor, String),
     Application,
     Draw,
-    Region(Area),
+    Region(Region),
 }
 
-fn choices(area: Option<Area>) -> Result<Vec<Option<Choice>>, Box<dyn std::error::Error>> {
+fn choices(area: Option<Region>) -> Result<Vec<Option<Choice>>, Box<dyn std::error::Error>> {
     let primary = Monitor::primary()?;
     let mut screens = Monitor::enumerate()?;
     screens.sort_by_key(|m| *m != primary);
@@ -42,14 +46,17 @@ fn choices(area: Option<Area>) -> Result<Vec<Option<Choice>>, Box<dyn std::error
         (1024, 768),
     ] {
         if x <= w && y <= h {
-            items.push(Some(Choice::Region(Area((w - x) / 2, (h - y) / 2, x, y))))
+            items.push(Some(Choice::Region(Region {
+                monitor: primary,
+                area: Area((w - x) / 2, (h - y) / 2, x, y),
+            })))
         }
     }
     Ok(items)
 }
 pub fn show(
     ui: &Panel,
-    area: Option<Area>,
+    area: Option<Region>,
     monitor: Option<Monitor>,
 ) -> Result<Option<Choice>, Box<dyn std::error::Error>> {
     let menu = Menu::empty()?;
@@ -70,7 +77,10 @@ pub fn show(
                     && selected < ui.get_targets().row_count() as i32,
             ),
             Some(Choice::Draw) => ("鼠标框选区域…".into(), false),
-            Some(Choice::Region(Area(_, _, w, h))) => {
+            Some(Choice::Region(Region {
+                area: Area(_, _, w, h),
+                ..
+            })) => {
                 let prev = last.take().is_some();
                 (
                     if prev {
@@ -94,7 +104,10 @@ use slint::Model;
 #[test]
 #[ignore = "requires interactive monitor"]
 fn region_options() {
-    let a = Area(20, 10, 300, 200);
+    let a = Region {
+        monitor: Monitor::primary().unwrap(),
+        area: Area(20, 10, 300, 200),
+    };
     let options = choices(Some(a)).unwrap();
     assert!(matches!(options[0], Some(Choice::Screen(..))));
     assert!(

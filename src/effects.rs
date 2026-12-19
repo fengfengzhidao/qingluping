@@ -11,7 +11,7 @@ use windows::{
 use windows_capture::{monitor::Monitor, window::Window};
 use windows_sys::Win32::{
     Foundation::*,
-    Graphics::{Dwm::*, Gdi::*},
+    Graphics::Dwm::*,
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::GetCursorPos},
 };
 
@@ -185,13 +185,8 @@ impl Effects {
             } else {
                 Monitor::primary()?
             };
-            let mut info = MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFO>() as _,
-                ..Default::default()
-            };
-            if unsafe { GetMonitorInfoW(m.as_raw_hmonitor(), &mut info) } != 0 {
-                origin = (info.rcMonitor.left, info.rcMonitor.top);
-            }
+            let screen = crate::desktop::bounds(m).ok_or("显示器已断开，请重新选择录制区域")?;
+            origin = (screen.left, screen.top);
             if let Some(crate::desktop::Area(x, y, _, _)) = area {
                 origin.0 += x as i32;
                 origin.1 += y as i32;
@@ -219,6 +214,11 @@ impl Effects {
         self.shortcuts.pause();
         self.ripple = None;
     }
+    // Only startup requires a usable camera. During recording, release a failed
+    // reader once and keep drawing the other overlays on the live screen.
+    pub fn update_camera(&mut self) -> Result<()> {
+        refresh_camera(&mut self.camera, Camera::refresh)
+    }
     fn cursor(&self) -> Option<(i32, i32)> {
         let mut p = POINT::default();
         if unsafe { GetCursorPos(&mut p) } == 0 {
@@ -245,13 +245,7 @@ impl Effects {
         };
         Some((p.x - x, p.y - y))
     }
-    pub fn draw<'a>(
-        &'a mut self,
-        cfg: &Config,
-        data: &'a [u8],
-        w: u32,
-        h: u32,
-    ) -> Result<&'a [u8]> {
+    pub fn draw<'a>(&'a mut self, cfg: &Config, data: &'a [u8], w: u32, h: u32) -> &'a [u8] {
         if cfg.clicks {
             for (i, key) in [VK_LBUTTON, VK_RBUTTON].into_iter().enumerate() {
                 let pressed = down(key);
@@ -279,7 +273,7 @@ impl Effects {
             self.ripple = None
         }
         if self.camera.is_none() && self.ripple.is_none() && !shortcuts {
-            return Ok(data);
+            return data;
         }
         self.buffer.clear();
         self.buffer.extend_from_slice(data);
@@ -289,8 +283,7 @@ impl Effects {
             h: h as _,
         };
         let mut bottom = canvas.h;
-        if let Some(cam) = self.camera.as_mut() {
-            cam.refresh()?;
+        if let Some(cam) = self.camera.as_ref() {
             let top = canvas.pip(&cam.frame, cam.size, cfg.camera, cfg.cam_size);
             if cfg.camera == 2 {
                 bottom = top;
@@ -309,8 +302,30 @@ impl Effects {
                 Instant::now(),
             );
         }
-        Ok(&self.buffer)
+        &self.buffer
     }
+}
+
+fn refresh_camera<T>(
+    camera: &mut Option<T>,
+    refresh: impl FnOnce(&mut T) -> Result<()>,
+) -> Result<()> {
+    if let Some(reader) = camera.as_mut()
+        && let Err(e) = refresh(reader)
+    {
+        *camera = None;
+        return Err(e);
+    }
+    Ok(())
+}
+
+#[test]
+fn disconnected_camera_is_disabled_once() {
+    let mut camera = Some(());
+    refresh_camera(&mut camera, |_| Ok(())).unwrap();
+    assert!(refresh_camera(&mut camera, |_| Err("摄像头无画面".into())).is_err());
+    assert!(camera.is_none());
+    refresh_camera(&mut camera, |_| panic!("不应重复访问已断开的设备")).unwrap();
 }
 
 #[test]

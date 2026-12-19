@@ -1,4 +1,8 @@
 use crate::{audio::Audio, config::Config, desktop::Area};
+use fast_image_resize::{
+    FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer,
+    images::{CroppedImageMut, Image, ImageRef},
+};
 use std::{
     io::{self, Write},
     os::windows::process::CommandExt,
@@ -6,7 +10,7 @@ use std::{
     process::{Command, Stdio},
     sync::{
         Arc, Mutex,
-        mpsc::{Receiver, Sender},
+        mpsc::{self, Receiver, Sender},
     },
     time::{Duration, Instant},
 };
@@ -143,6 +147,46 @@ struct Pixels {
     h: u32,
     data: Vec<u8>,
 }
+// FFmpeg's rawvideo pipe has a fixed frame size. Keep WGC frames untouched
+// for screenshots and only resample the composited video when sizes differ.
+#[derive(Default)]
+struct VideoCanvas {
+    resizer: Resizer,
+    image: Option<Image<'static>>,
+    content: (u32, u32),
+}
+impl VideoCanvas {
+    fn fit<'a>(
+        &'a mut self,
+        data: &'a [u8],
+        (w, h): (u32, u32),
+        (width, height): (u32, u32),
+    ) -> io::Result<&'a [u8]> {
+        if (w, h) == (width, height) {
+            return Ok(data);
+        }
+        let scale = (width as f64 / w as f64).min(height as f64 / h as f64);
+        let cw = (w as f64 * scale).round().clamp(1., width as f64) as u32;
+        let ch = (h as f64 * scale).round().clamp(1., height as f64) as u32;
+        let image = self
+            .image
+            .get_or_insert_with(|| Image::new(width, height, PixelType::U8x4));
+        if self.content != (cw, ch) {
+            image.buffer_mut().fill(0);
+            self.content = (cw, ch);
+        }
+        let src = ImageRef::new(w, h, data, PixelType::U8x4).map_err(io::Error::other)?;
+        let mut dst = CroppedImageMut::new(image, (width - cw) / 2, (height - ch) / 2, cw, ch)
+            .map_err(io::Error::other)?;
+        let options = ResizeOptions::new()
+            .resize_alg(ResizeAlg::Interpolation(FilterType::Bilinear))
+            .use_alpha(false);
+        self.resizer
+            .resize(&src, &mut dst, &options)
+            .map_err(io::Error::other)?;
+        Ok(image.buffer())
+    }
+}
 type Latest = Arc<Mutex<Option<Arc<Pixels>>>>;
 struct Source {
     latest: Latest,
@@ -161,6 +205,9 @@ impl GraphicsCaptureApiHandler for Source {
     }
     fn on_frame_arrived(&mut self, frame: &mut Frame, _: InternalCaptureControl) -> io::Result<()> {
         let (w, h) = (frame.width(), frame.height());
+        if w == 0 || h == 0 {
+            return Ok(());
+        }
         let (buf, w, h) = match self.area {
             Some(Area(x, y, cw, ch)) if x + cw <= w && y + ch <= h => (
                 frame
@@ -250,6 +297,61 @@ fn snapshot(dir: &crate::config::Store, p: &Pixels) -> Result<PathBuf> {
     Ok(path)
 }
 
+// WGC discards the first frame after a size change while recreating its
+// frame pool. A static window may not paint again unless asked to.
+struct WindowResize {
+    window: Window,
+    size: (i32, i32),
+    pending: Option<(Instant, std::sync::Weak<Pixels>)>,
+}
+impl WindowResize {
+    fn size(window: Window) -> Option<(i32, i32)> {
+        let rect = window.rect().ok()?;
+        Some((rect.right - rect.left, rect.bottom - rect.top))
+    }
+    fn new(window: Window) -> Option<Self> {
+        Some(Self {
+            window,
+            size: Self::size(window)?,
+            pending: None,
+        })
+    }
+    fn poll(&mut self, latest: &Latest) {
+        let Some(size) = Self::size(self.window) else {
+            return;
+        };
+        if self.size != size {
+            self.size = size;
+            self.pending = latest
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|p| (Instant::now(), Arc::downgrade(p)));
+        }
+        if let Some((changed, frame)) = &self.pending
+            && changed.elapsed() >= Duration::from_millis(150)
+        {
+            if let Some(previous) = frame.upgrade()
+                && latest
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|p| Arc::ptr_eq(p, &previous))
+                && !crate::desktop::minimized(&self.window)
+            {
+                unsafe {
+                    windows_sys::Win32::Graphics::Gdi::InvalidateRect(
+                        self.window.as_raw_hwnd(),
+                        std::ptr::null(),
+                        0,
+                    );
+                }
+            }
+            self.pending = None;
+        }
+    }
+}
+
 pub fn run(
     target: Option<Window>,
     area: Option<Area>,
@@ -260,6 +362,7 @@ pub fn run(
     tx: Sender<Event>,
 ) -> Result<()> {
     let latest = Latest::default();
+    let mut resize = target.and_then(WindowResize::new);
     macro_rules! start {
         ($item:expr) => {
             Source::start_free_threaded(Settings::new(
@@ -336,6 +439,22 @@ pub fn run(
                 return Err(format!("无法创建恢复缓存 ({e})").into());
             }
         };
+        // One writer preserves numbering. Bound the queue because each pending
+        // screenshot retains an entire uncompressed frame.
+        let (photos, pending) = mpsc::sync_channel::<Arc<Pixels>>(2);
+        let photo_dir = dir.clone();
+        let events = tx.clone();
+        let writer = std::thread::spawn(move || {
+            for pixels in pending {
+                let _ = events.send(match snapshot(&photo_dir, &pixels) {
+                    Ok(f) => Event::Saved(f),
+                    Err(e) => Event::Error(format!("截图保存失败 ({e})")),
+                });
+            }
+        });
+        let video_size = (first.w, first.h);
+        drop(first);
+        let mut canvas = VideoCanvas::default();
         audio.active(!paused);
         let mut input = child.stdin.take().unwrap();
 
@@ -343,24 +462,24 @@ pub fn run(
         let mut next = Instant::now();
         let mut write = Ok(());
         // WGC may not deliver new frames on a static desktop. Repeat at the selected rate.
-        let mut effect_error = None;
         loop {
             if control.is_finished() {
                 break;
             }
-            let p = latest.lock().unwrap().clone().unwrap();
-            if (p.w, p.h) != (first.w, first.h) {
-                break;
+            if let Some(resize) = &mut resize {
+                resize.poll(&latest);
             }
             if !paused && Instant::now() >= next {
-                let frame = match effects.draw(&cfg, &p.data, p.w, p.h) {
-                    Ok(frame) => frame,
-                    Err(e) => {
-                        effect_error = Some(e);
-                        break;
-                    }
-                };
-                write = input.write_all(frame);
+                let p = latest.lock().unwrap().clone().unwrap();
+                if let Err(e) = effects.update_camera() {
+                    let _ = tx.send(Event::Notice(format!(
+                        "摄像头中断，已关闭画中画，继续录屏 ({e})"
+                    )));
+                }
+                let frame = effects.draw(&cfg, &p.data, p.w, p.h);
+                write = canvas
+                    .fit(frame, (p.w, p.h), video_size)
+                    .and_then(|frame| input.write_all(frame));
                 if write.is_err() {
                     break;
                 }
@@ -420,11 +539,14 @@ pub fn run(
                     next = Instant::now();
                 }
                 Ok(Action::Photo) => {
-                    tx.send(match snapshot(&dir, &p) {
-                        Ok(f) => Event::Saved(f),
-                        Err(e) => Event::Error(e.to_string()),
-                    })
-                    .ok();
+                    let pixels = latest.lock().unwrap().clone().unwrap();
+                    if let Err(e) = photos.try_send(pixels) {
+                        let msg = match e {
+                            mpsc::TrySendError::Full(_) => "截图保存繁忙，请稍后再试",
+                            mpsc::TrySendError::Disconnected(_) => "截图保存线程已退出",
+                        };
+                        let _ = tx.send(Event::Error(msg.into()));
+                    }
                 }
                 _ => (),
             }
@@ -432,7 +554,12 @@ pub fn run(
         drop(effects);
         audio.active(false);
         drop(input);
-        finish(child)?;
+        drop(photos);
+        let encoded = finish(child);
+        if writer.join().is_err() {
+            let _ = tx.send(Event::Error("截图保存线程异常退出".into()));
+        }
+        encoded?;
         write?;
         if count == 0 {
             return Err("没有录到视频帧".into());
@@ -442,9 +569,6 @@ pub fn run(
             .map_err(|e| format!("声音合并失败，已保留无声视频 ({e})"))?;
         cache.complete();
         tx.send(Event::Saved(path)).ok();
-        if let Some(e) = effect_error {
-            return Err(format!("摄像头中断，已保存已有录像 ({e})").into());
-        }
         Ok(())
     })();
     if control.is_finished() {
@@ -453,6 +577,147 @@ pub fn run(
         control.stop()?
     }
     result
+}
+
+#[test]
+fn resize_keeps_aspect_ratio_and_clears_bars() -> Result<()> {
+    let mut canvas = VideoCanvas::default();
+    let size = (12, 8);
+    let original = vec![77; 12 * 8 * 4];
+    assert!(std::ptr::eq(
+        canvas.fit(&original, size, size)?,
+        original.as_slice()
+    ));
+    for (w, h, left, top) in [(4, 4, 2, 0), (24, 8, 0, 2), (6, 4, 0, 0), (3, 6, 4, 0)] {
+        let source = vec![180; w as usize * h as usize * 4];
+        let frame = canvas.fit(&source, (w, h), size)?;
+        assert_eq!(frame.len(), original.len());
+        for (i, pixel) in frame.chunks_exact(4).enumerate() {
+            let inside =
+                (left..12 - left).contains(&(i % 12)) && (top..8 - top).contains(&(i / 12));
+            assert_eq!(pixel, if inside { &[180; 4] } else { &[0; 4] });
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires an interactive WGC desktop"]
+fn resize_window_while_recording() -> Result<()> {
+    use std::{ptr::null_mut, thread};
+    use windows_sys::{
+        Win32::{Graphics::Gdi::UpdateWindow, UI::WindowsAndMessaging::*},
+        w,
+    };
+    let dir = tempfile::tempdir()?;
+    let store = crate::config::Store::test(dir.path().into());
+    let (tx, rx) = mpsc::channel();
+    let (events, updates) = mpsc::channel();
+    // Capture only our own borderless white test window.
+    let card = unsafe {
+        CreateWindowExW(
+            WS_EX_NOACTIVATE,
+            w!("STATIC"),
+            w!("轻录屏缩放测试"),
+            WS_VISIBLE | WS_POPUP | 6,
+            100,
+            100,
+            320,
+            200,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            null_mut(),
+        )
+    };
+    assert!(!card.is_null());
+    let target = Window::from_raw_hwnd(card);
+    let worker = thread::spawn(move || {
+        run(
+            Some(target),
+            None,
+            Options {
+                encoder: 4,
+                ..Default::default()
+            },
+            false,
+            store,
+            rx,
+            events,
+        )
+    });
+    let mut files = Vec::new();
+    let start = Instant::now();
+    let mut stopped = false;
+    while !worker.is_finished() && start.elapsed() < Duration::from_secs(12) {
+        unsafe {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                DispatchMessageW(&msg);
+            }
+        }
+        for event in updates.try_iter() {
+            match event {
+                Event::Time(s @ (0 | 2)) => unsafe {
+                    let (w, h) = if s == 0 { (200, 320) } else { (480, 160) };
+                    SetWindowPos(
+                        card,
+                        null_mut(),
+                        0,
+                        0,
+                        w,
+                        h,
+                        SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+                    );
+                    UpdateWindow(card);
+                },
+                Event::Time(1) => tx.send(Action::Photo)?,
+                Event::Time(3) => {
+                    tx.send(Action::Photo)?;
+                    tx.send(Action::Stop)?;
+                    stopped = true;
+                }
+                Event::Saved(p) => files.push(p),
+                Event::Error(e) => panic!("{e}"),
+                _ => (),
+            }
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    drop(tx);
+    unsafe {
+        DestroyWindow(card);
+    }
+    worker.join().unwrap()?;
+    files.extend(updates.try_iter().filter_map(|e| {
+        if let Event::Saved(p) = e {
+            Some(p)
+        } else {
+            None
+        }
+    }));
+    assert!(stopped);
+    assert_eq!(files.len(), 3);
+    for (p, expected) in files
+        .iter()
+        .zip(["png,200,320", "png,480,160", "h264,320,200"])
+    {
+        let out = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-show_entries",
+                "stream=codec_name,width,height",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(p)
+            .output()?;
+        let info = String::from_utf8_lossy(&out.stdout);
+        println!("{}", info.trim());
+        assert_eq!(info.trim(), expected);
+    }
+    Ok(())
 }
 
 #[test]
