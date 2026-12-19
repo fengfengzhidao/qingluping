@@ -249,9 +249,8 @@ pub fn listed(win: &windows_capture::window::Window) -> bool {
     }
 }
 
-pub(crate) fn panel_handle(ui: &crate::Panel) -> Option<HWND> {
+pub(crate) fn panel_handle(ui: &impl slint::ComponentHandle) -> Option<HWND> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    use slint::ComponentHandle;
     let handle = ui.window().window_handle();
     if let Ok(native) = handle.window_handle()
         && let RawWindowHandle::Win32(win) = native.as_raw()

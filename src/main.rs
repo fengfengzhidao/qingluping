@@ -8,6 +8,7 @@ mod explorer;
 mod keys;
 mod outline;
 mod preferences;
+mod prompter;
 mod region_menu;
 mod selector;
 mod shortcut_overlay;
@@ -125,6 +126,7 @@ slint::slint! {
                     Tool { label: "录制"; glyph: "\u{e7c8}"; ink: #e13a46; clicked => {root.action(0);} }
                     Tool { label: "截图"; glyph: "\u{e722}"; clicked => {root.action(2);} }
                     Tool { label: "录制区域"; glyph: "\u{e7a8}"; clicked => {root.action(7);} }
+                    Tool { label: "提词器"; glyph: "\u{e8a4}"; ink: #7952bc; clicked => {root.action(14);} }
                     Tool { label: "打开"; glyph: "\u{e838}"; ink: #ce820e; clicked => {root.action(3);} }
                     Tool { label: "编码"; glyph: "\u{e714}"; clicked => {root.action(11);} }
                     Tool { label: "声音"; glyph: root.mic>0 ? "\u{e720}" : root.system-audio ? "\u{e767}" : "\u{e74f}"; ink: #098673; clicked => {root.action(10);} }
@@ -139,8 +141,9 @@ slint::slint! {
                     Tool { width: 72px; label: "停止"; glyph: "\u{e71a}"; ink: #da3544; clicked => {root.action(0);} }
                     Tool { width: 72px; label: root.paused ? "继续" : "暂停"; glyph: root.paused ? "\u{e768}" : "\u{e769}"; ink: root.paused ? #098673 : #d48115; clicked => {root.action(1);} }
                     if !root.audio-only: Tool { width: 72px; label: "截图"; glyph: "\u{e722}"; clicked => {root.action(2);} }
+                    if !root.audio-only: Tool { width: 64px; label: "提词器"; glyph: "\u{e8a4}"; ink: #7952bc; clicked => {root.action(14);} }
                     VerticalLayout {
-                        padding-left: 18px;
+                        padding-left: 10px;
                         Text { text: root.elapsed; font-family: "Consolas"; font-size: 29px; color: #183855; vertical-alignment: center; }
                         Text { text: root.usage; font-size: 12px; color: #466584; vertical-alignment: center; }
                     }
@@ -538,6 +541,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let dialog = preferences::setup(&ui, store.clone(), keys.clone())?;
     let settings = dialog.as_weak();
     let chooser = selector.dialog.as_weak();
+    let prompt = prompter::setup()?;
+    let prompt_clock = prompt.clone_strong();
+    let prompt_close = prompt.as_weak();
     let sound = sound_menu::SoundPicker::new()?;
     let popup = sound.as_weak();
     let monitor_popup = sound.as_weak();
@@ -574,6 +580,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let _ = d.hide();
         }
         if let Some(d) = chooser.upgrade() {
+            let _ = d.hide();
+        }
+        if let Some(d) = prompt_close.upgrade() {
             let _ = d.hide();
         }
         slint::CloseRequestResponse::HideWindow
@@ -639,6 +648,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ui.set_audio_only(key == 9);
                 ui.set_info("".into());
                 if key == 9 {
+                    prompt.invoke_dismiss();
                     border.show(None);
                 }
             }
@@ -646,6 +656,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let audio_only = ui.get_audio_only();
         if audio_only && matches!(key, 2 | 5 | 7) {
+            return;
+        }
+        if key == 14 {
+            if !audio_only {
+                prompter::toggle(&prompt, &ui);
+            }
             return;
         }
         if key == 10 {
@@ -759,6 +775,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             return;
         }
         if !audio_only {
+            prompter::verify(&prompt, &ui);
             prune(&ui, area.get(), &windows, &unavailable.borrow());
         }
         let index = if audio_only { 0 } else { ui.get_selected() };
@@ -875,6 +892,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         slint::CloseRequestResponse::HideWindow
     });
+    let mut scroll_ready = false;
     timer.start(
         slint::TimerMode::Repeated,
         Duration::from_millis(100),
@@ -883,6 +901,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(d) = monitor_popup.upgrade() {
                 sound_menu::close_if_inactive(&d);
             }
+            prompter::verify(&prompt_clock, &ui);
             instance.restore(&ui);
             match tray.borrow_mut().poll(&ui) {
                 1 => desktop::restore_panel(&ui),
@@ -998,6 +1017,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     Event::Time(s) => {
+                        // 以视频已写入的时长计时，倒计时、准备和暂停都不占用读稿时间。
+                        scroll_ready = !ui.get_audio_only() && prompter::ready_to_scroll(s);
                         ui.set_elapsed(
                             format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60).into(),
                         );
@@ -1010,6 +1031,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     Event::Error(e) => ui.set_info(e.into()),
                 }
             }
+            prompt_clock.set_running(scroll_ready && ui.get_recording() && !ui.get_paused());
             if done {
                 if let Err(e) = state
                     .take()
@@ -1027,6 +1049,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 if exiting.get() {
                     let _ = slint::quit_event_loop();
                 }
+                scroll_ready = false;
+                prompt_clock.set_running(false);
                 ui.set_busy(false);
                 ui.set_system_level(0.);
                 ui.set_mic_level(0.);
