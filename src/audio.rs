@@ -281,6 +281,33 @@ struct Voice {
     output: Vec<f32>,
     elapsed: Duration,
 }
+
+fn recording_aec() -> sonora::config::EchoCanceller3Config {
+    let mut aec = sonora::config::EchoCanceller3Config::default();
+    let s = &mut aec.suppressor;
+
+    // Detect the speaker over music after 4 qualifying 4 ms blocks instead of 12.
+    let detector = &mut s.dominant_nearend_detection;
+    detector.enr_threshold = 0.5;
+    detector.snr_threshold = 15.0;
+    detector.trigger_threshold = 4;
+    detector.hold_duration = 55;
+
+    // During speech, widen the transition to full suppression, especially for
+    // consonants. Keep the normal masks and the adaptive delay estimator.
+    let speech = &mut s.nearend_tuning;
+    speech.mask_lf.enr_transparent = 1.3;
+    speech.mask_lf.enr_suppress = 2.5;
+    speech.mask_hf.enr_transparent = 0.4;
+    speech.mask_hf.enr_suppress = 1.4;
+    speech.max_inc_factor = 4.0;
+    speech.max_dec_factor_lf = 0.55;
+    // Let deeply suppressed bands reopen quickly at the start of a word.
+    // This controls the first gain increase, not the minimum output gain.
+    s.floor_first_increase = 0.05;
+    aec
+}
+
 impl Voice {
     fn new(cfg: &crate::config::Config, system: Option<u64>, mic: u64) -> Option<Box<Self>> {
         let reference = system.filter(|_| cfg.echo_cancel);
@@ -289,9 +316,17 @@ impl Voice {
         }
         let capture = sonora::StreamConfig::new(mic as u32, 1);
         let render = sonora::StreamConfig::new(reference.unwrap_or(mic) as u32, 1);
-        let apm = sonora::AudioProcessing::builder()
+        let mut builder = sonora::AudioProcessing::builder();
+        if reference.is_some() {
+            builder = builder.echo_canceller3_config(recording_aec());
+        }
+        let apm = builder
             .config(sonora::Config {
-                echo_canceller: reference.map(|_| Default::default()),
+                echo_canceller: reference.map(|_| sonora::config::EchoCanceller {
+                    // Ease suppression when playback does not reach the microphone.
+                    transparent_mode: sonora::config::TransparentModeType::Hmm,
+                    ..Default::default()
+                }),
                 noise_suppression: cfg.noise_suppression.then(Default::default),
                 gain_controller2: cfg.auto_gain.then(|| sonora::config::GainController2 {
                     adaptive_digital: Some(Default::default()),
@@ -339,6 +374,23 @@ impl Voice {
         Ok(())
     }
 }
+
+// Share the same mix for video, audio-only exports and interrupted recordings.
+fn map_audio(cmd: &mut std::process::Command, first: usize, tracks: usize, rate: u32) {
+    if tracks == 2 {
+        // Limit after resampling. Keep unity gain below -1 dBFS, disable automatic
+        // make-up gain and compensate the limiter's 5 ms lookahead for A/V sync.
+        let filter = format!(
+            "[{first}:a][{}:a]amix=inputs=2:duration=longest:normalize=0,\
+             aresample={rate},alimiter=limit=0.891251:attack=5:release=80:level=0:latency=1[a]",
+            first + 1
+        );
+        cmd.args(["-filter_complex", &filter, "-map", "[a]"]);
+    } else if tracks == 1 {
+        cmd.args(["-map", &format!("{first}:a")]);
+    }
+}
+
 impl Audio {
     pub fn open(system: bool, mic: Mic, cfg: &crate::config::Config) -> Result<Self> {
         keep_com_alive()?;
@@ -412,7 +464,7 @@ impl Audio {
             (frames as u128 * 1_000_000_000).div_ceil(fps as u128) as u64,
         ))
     }
-    fn add_inputs(&self, cmd: &mut std::process::Command, first: usize) {
+    fn add_inputs(&self, cmd: &mut std::process::Command, first: usize, rate: u32) {
         for track in &self.0 {
             cmd.args([
                 "-f",
@@ -425,19 +477,7 @@ impl Audio {
             ])
             .arg(track.file.path());
         }
-        if self.0.len() == 2 {
-            cmd.args([
-                "-filter_complex",
-                &format!(
-                    "[{first}:a][{}:a]amix=inputs=2:duration=longest[a]",
-                    first + 1
-                ),
-                "-map",
-                "[a]",
-            ]);
-        } else {
-            cmd.args(["-map", &format!("{first}:a")]);
-        }
+        map_audio(cmd, first, self.0.len(), rate);
     }
     fn flush_elapsed(&mut self, elapsed: Duration) -> io::Result<()> {
         let remaining = |t: &Track, end: Duration| {
@@ -477,7 +517,7 @@ impl Audio {
     fn export(&self, path: &Path, format: Format, settings: &crate::config::Config) -> Result<()> {
         let mut cmd = crate::engine::ffmpeg()?;
         cmd.stdin(Stdio::null()).args(["-v", "error", "-n"]);
-        self.add_inputs(&mut cmd, 0);
+        self.add_inputs(&mut cmd, 0, settings.sample_rate());
         cmd.args(["-vn", "-ar", &settings.sample_rate().to_string()]);
         match format {
             Format::Mp3 => cmd.args([
@@ -506,7 +546,7 @@ impl Audio {
         cmd.stdin(Stdio::null())
             .args(["-v", "error", "-i"])
             .arg(video);
-        self.add_inputs(&mut cmd, 1);
+        self.add_inputs(&mut cmd, 1, 48000);
         cmd.args(["-map", "0:v"]);
         crate::engine::finish(
             cmd.args([
@@ -657,20 +697,12 @@ fn restore_one(cache: &Path, store: &crate::config::Store, audio_only: bool) -> 
     if video {
         cmd.args(["-map", "0:v:0", "-c:v", "copy"]);
     }
-    let first = usize::from(video);
-    if tracks == 2 {
-        cmd.args([
-            "-filter_complex",
-            &format!(
-                "[{first}:a][{}:a]amix=inputs=2:duration=longest[a]",
-                first + 1
-            ),
-            "-map",
-            "[a]",
-        ]);
-    } else if tracks == 1 {
-        cmd.args(["-map", &format!("{first}:a")]);
-    }
+    let mix_rate = if video {
+        48000
+    } else {
+        rates.first().copied().unwrap_or(48000) as u32
+    };
+    map_audio(&mut cmd, usize::from(video), tracks, mix_rate);
     if tracks > 0 {
         if video {
             cmd.args(["-c:a", "aac", "-ar", "48000", "-b:a", "192k"]);
@@ -791,6 +823,50 @@ mod tests {
         println!("近端测试音幅值 {:.0} / 8000", near_power / 50.);
         assert!(near_power / 50. > 3000.);
         assert!(reduction > 10.);
+        Ok(())
+    }
+
+    #[test]
+    fn speech_survives_unrelated_playback() -> Result<()> {
+        assert!(recording_aec().validate());
+        let cfg = crate::config::Config {
+            noise_suppression: false,
+            ..Default::default()
+        };
+        let mut voice = Voice::new(&cfg, Some(48000), 48000).unwrap();
+        let mut tones = [0.0; 3];
+        let mut blocks = 0;
+        // A headset-like case: loud playback, with only a quiet voice-like
+        // signal on the mic. Check several harmonics after initial adaptation.
+        for frame in 0..400 {
+            let mut play = [[0; 2]; 480];
+            let mut mic = play;
+            for i in 0..480 {
+                let wave = |hz: f64| (std::f64::consts::TAU * i as f64 * hz / 48000.).sin();
+                play[i] =
+                    [(6000. * wave(300.) + 5000. * wave(700.) + 3000. * wave(2700.)) as i16; 2];
+                if frame >= 45 && frame % 40 < 20 {
+                    mic[i] =
+                        [(1600. * wave(200.) + 1200. * wave(600.) + 600. * wave(2600.)) as i16; 2];
+                }
+            }
+            voice.process(&play, &mut mic)?;
+            if frame >= 240 && (4..18).contains(&(frame % 40)) {
+                for (total, hz) in tones.iter_mut().zip([200., 600., 2600.]) {
+                    let (mut sin, mut cos) = (0.0_f64, 0.0_f64);
+                    for (i, pair) in mic.iter().enumerate() {
+                        let (s, c) = (std::f64::consts::TAU * i as f64 * hz / 48000.).sin_cos();
+                        sin += pair[0] as f64 * s;
+                        cos += pair[0] as f64 * c;
+                    }
+                    *total += sin.hypot(cos) / 240.;
+                }
+                blocks += 1;
+            }
+        }
+        for (total, input) in tones.into_iter().zip([1600., 1200., 600.]) {
+            assert!(total / blocks as f64 > input * 0.65);
+        }
         Ok(())
     }
 
@@ -949,10 +1025,73 @@ mod tests {
         assert!(!has_pending(tmp.path()));
         let saved = tmp.path().join("音频_0002.flac");
         assert!(saved.metadata()?.len() > 0);
+        let recovered = decode_stereo(&saved)?;
+        assert_eq!(recovered.len(), 4800);
+        assert_eq!(recovered[2400], [2468, 4690]);
         recover(store.clone(), tx)?;
         assert_eq!(store.get().next, 3);
         Ok(())
     }
+
+    fn decode_stereo(path: &Path) -> Result<Vec<[i16; 2]>> {
+        let out = crate::engine::ffmpeg()?
+            .args(["-v", "error", "-i"])
+            .arg(path)
+            .args(["-ac", "2", "-f", "s16le", "pipe:1"])
+            .output()?;
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(out
+            .stdout
+            .chunks_exact(4)
+            .map(|b| {
+                [
+                    i16::from_le_bytes([b[0], b[1]]),
+                    i16::from_le_bytes([b[2], b[3]]),
+                ]
+            })
+            .collect())
+    }
+
+    #[test]
+    fn mix_preserves_level_and_limits_peaks() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut audio = Audio::default();
+        for system in [true, false] {
+            let mut track = Track {
+                queue: Arc::new(Mutex::new(Input::default())),
+                stream: None,
+                rate: 48000,
+                system,
+                file: Pcm::Temp(NamedTempFile::new()?),
+                written: 0,
+                volume: 100,
+            };
+            let mut frames = vec![[0, 0]; 24000];
+            if !system {
+                frames[480] = [8000, -8000];
+            }
+            frames[2400..4800].fill([6000, -6000]);
+            frames[9600..12000].fill([26000, -26000]);
+            frames[21600..].fill([3000, -3000]);
+            track.write(&frames)?;
+            audio.0.push(track);
+        }
+        let path = dir.path().join("双录 峰值.wav");
+        audio.export(&path, Format::Wav, &Default::default())?;
+        let pcm = decode_stereo(&path)?;
+        assert_eq!(pcm.len(), 24000);
+        assert_eq!(pcm[480], [8000, -8000]);
+        assert_eq!(pcm[3600], [12000, -12000]);
+        assert!(pcm.iter().flatten().all(|s| s.unsigned_abs() <= 29206));
+        assert!(pcm[11000][0] > 29000 && pcm[11000][1] < -29000);
+        assert_eq!(pcm[23999], [6000, -6000]);
+        Ok(())
+    }
+
     #[test]
     fn two_tones() -> Result<()> {
         let dir = tempfile::tempdir()?;

@@ -67,7 +67,7 @@ cd ffmpeg
     --enable-encoder=libx264,h264_nvenc,h264_amf,h264_qsv,png,aac,libmp3lame,pcm_s16le,flac,pcm_f32le,rawvideo \
     --enable-decoder=rawvideo,wrapped_avframe,pcm_s16le,aac,flac,mp3float,png,h264 \
     --enable-parser=h264,aac,mpegaudio,flac,png \
-    --enable-filter=pad,scale,format,aresample,amix,color
+    --enable-filter=pad,scale,format,aresample,amix,alimiter,color
 make -j"$jobs" ffmpeg.exe ffprobe.exe
 mkdir -p /out/bin
 for exe in ffmpeg.exe ffprobe.exe; do
